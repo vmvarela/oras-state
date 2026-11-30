@@ -1926,8 +1926,7 @@ func (wc *workspaceClient) ensureUnlockedMarker(ctx context.Context) (ocispec.De
 		// unlocked-* tombstone is overwritten, never state or a live lock, and
 		// the replacement is the same canonical bytes for every writer, so a
 		// plain Tag converges instead of racing.
-		slog.WarnContext(ctx, "repairing invalid unlocked marker",
-			"workspace", strings.TrimPrefix(wc.unlockedTag, unlockedTagPrefix), "tag", wc.unlockedTag)
+		slog.Warn("repairing invalid unlocked marker", "workspace", wc.stateID, "tag", wc.unlockedTag)
 	}
 	if err := tagPrePushNotFoundRetry(ctx, wc.client.repoClient.inner, desc, wc.unlockedTag); err != nil {
 		return ocispec.Descriptor{}, err
