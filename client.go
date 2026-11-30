@@ -1905,31 +1905,44 @@ func (wc *workspaceClient) clearLock(ctx context.Context, desc ocispec.Descripto
 }
 
 func (wc *workspaceClient) ensureUnlockedMarker(ctx context.Context) (ocispec.Descriptor, error) {
-	desc, err := retryWithResult(ctx, func(ctx context.Context) (ocispec.Descriptor, error) {
+	existing, resolveErr := retryWithResult(ctx, func(ctx context.Context) (ocispec.Descriptor, error) {
 		return wc.client.repoClient.inner.Resolve(ctx, wc.unlockedTag)
 	})
-	if err == nil {
-		wsTag := strings.TrimPrefix(wc.unlockedTag, unlockedTagPrefix)
-		data, mErr := copyManifestFromDescriptor(ctx, wc.client.repoClient.inner, desc)
-		if mErr != nil {
-			return ocispec.Descriptor{}, mErr
-		}
-		if !wc.client.isCopyUnlockMarker(data, wsTag) {
-			return ocispec.Descriptor{}, fmt.Errorf("unlocked marker tag %q does not hold a valid unlock marker", wc.unlockedTag)
-		}
-		return desc, nil
+	if resolveErr != nil && !isNotFound(resolveErr) {
+		return ocispec.Descriptor{}, resolveErr
 	}
-	if !isNotFound(err) {
-		return ocispec.Descriptor{}, err
+	if resolveErr == nil && wc.holdsUnlockMarker(ctx, existing) {
+		return existing, nil
 	}
-	desc, err = wc.packLockManifest(ctx, "", 0, 0, "")
+	desc, err := wc.packLockManifest(ctx, "", 0, 0, "")
 	if err != nil {
 		return ocispec.Descriptor{}, err
+	}
+	if resolveErr == nil {
+		// Releases before v0.3.1 reused whatever content sat under the
+		// provider-owned unlocked-* tag without validating it, so a workspace
+		// written by an older release can hold a tombstone this build rejects.
+		// Repair the tag instead of blocking every future unlock: only the
+		// unlocked-* tombstone is overwritten, never state or a live lock, and
+		// the replacement is the same canonical bytes for every writer, so a
+		// plain Tag converges instead of racing.
+		slog.WarnContext(ctx, "repairing invalid unlocked marker",
+			"workspace", strings.TrimPrefix(wc.unlockedTag, unlockedTagPrefix), "tag", wc.unlockedTag)
 	}
 	if err := tagPrePushNotFoundRetry(ctx, wc.client.repoClient.inner, desc, wc.unlockedTag); err != nil {
 		return ocispec.Descriptor{}, err
 	}
 	return desc, nil
+}
+
+// holdsUnlockMarker reports whether desc is the empty unlock tombstone this
+// build writes. Unreadable content counts as invalid so it gets repaired.
+func (wc *workspaceClient) holdsUnlockMarker(ctx context.Context, desc ocispec.Descriptor) bool {
+	data, err := copyManifestFromDescriptor(ctx, wc.client.repoClient.inner, desc)
+	if err != nil {
+		return false
+	}
+	return wc.client.isCopyUnlockMarker(data, strings.TrimPrefix(wc.unlockedTag, unlockedTagPrefix))
 }
 
 // retagToUnlocked points the lock tag at the "unlocked-" marker manifest, for

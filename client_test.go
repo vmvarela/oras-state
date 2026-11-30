@@ -1954,6 +1954,50 @@ func TestRemoteClient_UnlockFallbackWhenDeleteUnsupported(t *testing.T) {
 	}
 }
 
+// TestRemoteClient_UnlockRepairsLegacyUnlockedMarker covers workspaces written
+// before v0.3.1: older releases reused whatever content sat under unlocked-*
+// without validating it, so the tombstone can hold a real lock manifest. Unlock
+// must repair the tag instead of failing with "does not hold a valid unlock
+// marker" forever.
+func TestRemoteClient_UnlockRepairsLegacyUnlockedMarker(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeORASRepo()
+	deleteUnsup := &deleteUnsupportedRepo{delegatingRepo: delegatingRepo{inner: fake}}
+	repo := &orasRepositoryClient{inner: deleteUnsup, repository: "ghcr.io/test/repo"}
+	c := newRemoteClient(repo, "default")
+
+	legacy, err := c.packLockManifest(ctx, `{"ID":"old"}`, 3, 0, "old")
+	if err != nil {
+		t.Fatalf("packLockManifest: %v", err)
+	}
+	if err := fake.Tag(ctx, legacy, c.unlockedTag); err != nil {
+		t.Fatalf("tag legacy marker: %v", err)
+	}
+
+	lockID, err := c.lock(ctx, &LockInfo{ID: "lock-id", Operation: "apply", Created: time.Now()})
+	if err != nil {
+		t.Fatalf("lock: %v", err)
+	}
+	if err := c.unlock(ctx, lockID); err != nil {
+		t.Fatalf("unlock must repair the legacy marker, got: %v", err)
+	}
+
+	_, repaired, err := c.fetchManifestWithDesc(ctx, c.unlockedTag)
+	if err != nil {
+		t.Fatalf("fetch unlocked tag after repair: %v", err)
+	}
+	if !c.holdsUnlockMarker(ctx, repaired) {
+		t.Errorf("unlocked tag was not repaired into a valid marker")
+	}
+	held, _, err := c.fetchManifestWithDesc(ctx, c.lockTag)
+	if err != nil {
+		t.Fatalf("fetch lock tag after unlock: %v", err)
+	}
+	if info, _ := parseLockInfo(&held, c.stateTag); info != nil && info.ID != "" {
+		t.Errorf("lock tag still reports holder %q after unlock", info.ID)
+	}
+}
+
 // ─── List workspaces tests ────────────────────────────────────────────────────
 
 func TestList_ReturnsStoredWorkspaces(t *testing.T) {
