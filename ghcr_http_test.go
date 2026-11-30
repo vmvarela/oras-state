@@ -825,11 +825,14 @@ func TestDelete_GHCRLastTaggedVersionPublishesUnlockAnchor(t *testing.T) {
 	}
 }
 
-func TestDelete_GHCRAnchorFailureIsReported(t *testing.T) {
+func TestDelete_GHCRRepairsLegacyUnlockAnchor(t *testing.T) {
 	ctx := context.Background()
 	setGHCRDeleteRetryDelay(t, time.Millisecond)
 	fake := newFakeORASRepo()
 
+	// The first GHCR delete is rejected as "last tagged version" so the code
+	// must publish/repair an anchor; once an anchor exists the retry succeeds.
+	var deleteCalls int
 	httpClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if r.Method == http.MethodGet {
 			fake.mu.Lock()
@@ -854,6 +857,10 @@ func TestDelete_GHCRAnchorFailureIsReported(t *testing.T) {
 			b, _ := json.Marshal(list) //nolint:errchkjson // test fixture
 			return fakeGitHubResponse(http.StatusOK, string(b)), nil
 		}
+		deleteCalls++
+		if deleteCalls > 1 {
+			return fakeGitHubResponse(http.StatusNoContent, ""), nil
+		}
 		return fakeGitHubResponse(http.StatusBadRequest, `{"message":"You cannot delete the last tagged version of a package."}`), nil
 	})}
 
@@ -867,7 +874,8 @@ func TestDelete_GHCRAnchorFailureIsReported(t *testing.T) {
 		t.Fatalf("Put: %v", err)
 	}
 
-	// A live lock left on the unlock tag means the anchor cannot be published.
+	// A legacy writer left a real lock manifest on the unlock tag; it is not a
+	// valid tombstone, so the anchor must be repaired rather than reported.
 	wc := newWorkspaceClient(c, "default")
 	live, err := wc.packLockManifest(ctx, "held", 1, 0, "")
 	if err != nil {
@@ -877,12 +885,13 @@ func TestDelete_GHCRAnchorFailureIsReported(t *testing.T) {
 		t.Fatalf("tag foreign unlock marker: %v", err)
 	}
 
-	err = c.Delete(ctx, "default")
-	if err == nil {
-		t.Fatal("Delete succeeded; want anchor failure to be reported")
+	if err := c.Delete(ctx, "default"); err != nil {
+		t.Fatalf("Delete must repair the legacy unlock anchor, got: %v", err)
 	}
-	if !strings.Contains(err.Error(), "unlock anchor publish failed") || !strings.Contains(err.Error(), "does not hold a valid unlock marker") {
-		t.Fatalf("Delete error = %v; want anchor failure detail", err)
+	if _, anchor, err := wc.fetchManifestWithDesc(ctx, wc.unlockedTag); err != nil {
+		t.Fatalf("fetch repaired anchor: %v", err)
+	} else if !wc.holdsUnlockMarker(ctx, anchor) {
+		t.Errorf("legacy unlock anchor was not repaired into a valid marker")
 	}
 }
 
