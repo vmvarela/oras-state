@@ -1528,7 +1528,7 @@ func TestRemoteClient_RetagToUnlocked_DetectsRivalRetag(t *testing.T) {
 	c := newRemoteClient(repo, "default")
 	raceRepo.raceTag = c.lockTag
 
-	if err := c.retagToUnlocked(ctx, ""); err == nil {
+	if err := c.retagToUnlocked(ctx, "", false); err == nil {
 		t.Fatal("expected retagToUnlocked to detect rival retag of lock tag, got nil")
 	}
 }
@@ -1567,7 +1567,7 @@ func TestRemoteClient_RetagToUnlocked_RivalWinsBetweenPreflightAndRetag(t *testi
 
 	// Cold start: no lock tag, so the preflight re-Resolve finds nothing and
 	// proceeds; the rival hijacks the retag write; the read-back must abort.
-	if err := c.retagToUnlocked(ctx, ""); err == nil {
+	if err := c.retagToUnlocked(ctx, "", false); err == nil {
 		t.Fatal("expected retagToUnlocked to abort when the rival wins between preflight and retag, got nil")
 	}
 	// The rival's manifest must still own the lock tag.
@@ -1593,7 +1593,7 @@ func TestRemoteClient_RetagToUnlocked_AbortsWhenTagMovedBeforeRetag(t *testing.T
 
 	// Caller believes the lock points at some other digest: preflight must
 	// refuse to overwrite the rival's tag.
-	if err := c.retagToUnlocked(ctx, "sha256:"+strings.Repeat("0", 64)); err == nil {
+	if err := c.retagToUnlocked(ctx, "sha256:"+strings.Repeat("0", 64), false); err == nil {
 		t.Fatal("expected retagToUnlocked to abort on moved lock tag, got nil")
 	}
 	desc, rerr := fake.Resolve(ctx, c.lockTag)

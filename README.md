@@ -190,6 +190,8 @@ See the [conditional-write investigation](docs/oci-cas-investigation.md) for the
 
 In particular, `ErrMutableTagMoved` means a mutable tag moved or became ambiguous and the caller should stop rather than retry the publication blindly.
 
+When a registry cannot delete the lock manifest, `Unlock` retags to an unlocked marker. If verification still sees the previous lock digest confirmed just before the retag, `Unlock` retries only the read (up to three reads total, within the caller's context). An unexpected digest or failure to observe the marker within that limit returns an error without another retag. This does not apply when taking over an expired lock.
+
 A `PartialPublicationError` means the main state tag was published at the time of the write, but a later publication step, such as the history tag, failed. Callers must not treat that as a wholly failed state write, and must not assume the state tag remains current when the error is observed: a concurrent writer may already have superseded it.
 
 ## Workspace layout

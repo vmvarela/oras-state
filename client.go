@@ -969,7 +969,7 @@ func (wc *workspaceClient) lock(ctx context.Context, info *LockInfo) (string, er
 			if !wc.isLockStale(currentGen) {
 				return "", &LockError{Info: existing, Err: errStateLocked}
 			}
-			if err := wc.clearLock(ctx, lockDesc); err != nil {
+			if err := wc.clearLock(ctx, lockDesc, false); err != nil {
 				return "", err
 			}
 		}
@@ -1044,7 +1044,7 @@ func (wc *workspaceClient) lock(ctx context.Context, info *LockInfo) (string, er
 			// The tag moved: nothing of ours to clean, and nothing stranded.
 			return nil
 		}
-		if err := wc.clearLock(cleanupCtx, d); err != nil {
+		if err := wc.clearLock(cleanupCtx, d, false); err != nil {
 			return fmt.Errorf("lock-tag cleanup after failed verification: %w", err)
 		}
 		return nil
@@ -1375,7 +1375,8 @@ func (wc *workspaceClient) unlock(ctx context.Context, id string) error {
 		return fmt.Errorf("lock ID mismatch: held by %q", existing.ID)
 	}
 
-	return wc.clearLock(ctx, desc)
+	// Only explicit Unlock may wait out a stale read of its own lock.
+	return wc.clearLock(ctx, desc, true)
 }
 
 // List returns all workspace names stored in the OCI repository.
@@ -1891,7 +1892,7 @@ func (wc *workspaceClient) isLockStale(data *lockManifestData) bool {
 	return wc.client.config.LockTTL > 0 && isStoredLeaseExpired(data)
 }
 
-func (wc *workspaceClient) clearLock(ctx context.Context, desc ocispec.Descriptor) error {
+func (wc *workspaceClient) clearLock(ctx context.Context, desc ocispec.Descriptor, allowStaleRead bool) error {
 	err := retry(ctx, func(ctx context.Context) error {
 		return wc.client.repoClient.inner.Delete(ctx, desc)
 	})
@@ -1901,7 +1902,7 @@ func (wc *workspaceClient) clearLock(ctx context.Context, desc ocispec.Descripto
 	if !isDeleteUnsupported(err) {
 		return err
 	}
-	return wc.retagToUnlocked(ctx, desc.Digest.String())
+	return wc.retagToUnlocked(ctx, desc.Digest.String(), allowStaleRead)
 }
 
 func (wc *workspaceClient) ensureUnlockedMarker(ctx context.Context) (ocispec.Descriptor, error) {
@@ -1950,7 +1951,7 @@ func (wc *workspaceClient) holdsUnlockMarker(ctx context.Context, desc ocispec.D
 // and the operation aborts if it moved. This narrows the check→Tag race but
 // does NOT eliminate the residual last-writer-wins window (OCI tags have no
 // CAS); the read-back in verifyUnlockedMarker remains the race detector.
-func (wc *workspaceClient) retagToUnlocked(ctx context.Context, expectedDigest string) error {
+func (wc *workspaceClient) retagToUnlocked(ctx context.Context, expectedDigest string, allowStaleRead bool) error {
 	desc, err := wc.ensureUnlockedMarker(ctx)
 	if err != nil {
 		return err
@@ -1959,11 +1960,11 @@ func (wc *workspaceClient) retagToUnlocked(ctx context.Context, expectedDigest s
 	// Preflight: re-Resolve the lock tag right before overwriting it. A
 	// missing tag is fine (nobody holds the lock); a moved tag means another
 	// holder won — never overwrite their manifest with the marker.
-	current, err := wc.client.repoClient.inner.Resolve(ctx, wc.lockTag)
-	if err != nil && !isNotFound(err) {
-		return fmt.Errorf("failed to check lock tag %q before retag to unlocked: %w", wc.lockTag, err)
+	current, preflightErr := wc.client.repoClient.inner.Resolve(ctx, wc.lockTag)
+	if preflightErr != nil && !isNotFound(preflightErr) {
+		return fmt.Errorf("failed to check lock tag %q before retag to unlocked: %w", wc.lockTag, preflightErr)
 	}
-	if err == nil && current.Digest.String() != expectedDigest {
+	if preflightErr == nil && current.Digest.String() != expectedDigest {
 		return fmt.Errorf("lock tag %q changed before retag to unlocked (another holder may have re-locked)", wc.lockTag)
 	}
 
@@ -1975,22 +1976,31 @@ func (wc *workspaceClient) retagToUnlocked(ctx context.Context, expectedDigest s
 	if err := wc.publishMutableTag(ctx, desc, wc.lockTag); err != nil {
 		return err
 	}
-	return wc.verifyUnlockedMarker(ctx, desc)
+	return wc.verifyUnlockedMarker(ctx, desc, expectedDigest, allowStaleRead && preflightErr == nil && expectedDigest != "")
 }
 
-func (wc *workspaceClient) verifyUnlockedMarker(ctx context.Context, marker ocispec.Descriptor) error {
-	// Read-back: OCI tags are last-writer-wins (no CAS), so a rival holder may
-	// have re-tagged the lock between our Tag and this check. Re-Resolve and
-	// confirm the tag points at the marker we just published — this detects
-	// that another holder won, it cannot prevent it.
-	got, err := retryWithResult(ctx, func(ctx context.Context) (ocispec.Descriptor, error) {
-		return wc.client.repoClient.inner.Resolve(ctx, wc.lockTag)
-	})
+func (wc *workspaceClient) verifyUnlockedMarker(ctx context.Context, marker ocispec.Descriptor, previousDigest string, allowStaleRead bool) error {
+	stillLocked := errors.New("previous lock digest is still visible")
+	lastObserved := "<none>"
+	got, err := retryWithResultIf(ctx, func(ctx context.Context) (ocispec.Descriptor, error) {
+		got, err := wc.client.repoClient.inner.Resolve(ctx, wc.lockTag)
+		if err != nil {
+			return got, err
+		}
+		lastObserved = got.Digest.String()
+		// Only the preflight-confirmed digest may be stale; a rival ends the check.
+		if allowStaleRead && got.Digest != marker.Digest && lastObserved == previousDigest {
+			return got, stillLocked
+		}
+		return got, nil
+	}, func(err error) bool { return err == stillLocked || isTransientError(err) })
 	if err != nil {
-		return fmt.Errorf("failed to verify unlocked marker for %q: %w", wc.lockTag, err)
+		return fmt.Errorf("failed to verify unlocked marker for %q (previous %q, expected %q, last observed %q): %w",
+			wc.lockTag, previousDigest, marker.Digest, lastObserved, err)
 	}
 	if got.Digest != marker.Digest {
-		return fmt.Errorf("lock tag %q no longer points at the unlocked marker (another holder may have re-locked)", wc.lockTag)
+		return fmt.Errorf("lock tag %q no longer points at the unlocked marker (previous %q, expected %q, observed %q)",
+			wc.lockTag, previousDigest, marker.Digest, got.Digest)
 	}
 	return nil
 }
@@ -2285,6 +2295,10 @@ func retry(ctx context.Context, operation func(context.Context) error) error {
 }
 
 func retryWithResult[T any](ctx context.Context, operation func(context.Context) (T, error)) (T, error) {
+	return retryWithResultIf(ctx, operation, isTransientError)
+}
+
+func retryWithResultIf[T any](ctx context.Context, operation func(context.Context) (T, error), shouldRetry func(error) bool) (T, error) {
 	var zero T
 	var lastErr error
 	for attempt := 1; attempt <= 3; attempt++ {
@@ -2302,7 +2316,7 @@ func retryWithResult[T any](ctx context.Context, operation func(context.Context)
 			// while keeping the op error inspectable via errors.As/Unwrap.
 			return zero, fmt.Errorf("%w: %w", ctx.Err(), err)
 		}
-		if !isTransientError(err) {
+		if !shouldRetry(err) {
 			return zero, err
 		}
 		if attempt < 3 {
