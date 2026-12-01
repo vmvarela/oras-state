@@ -179,6 +179,8 @@ What it does and does not do:
 - It refuses while any `locked-*` tag holds a live lock. That check is cooperative, like every other lock in this library: it detects a writer, it cannot fence one. Drain writers before applying.
 - It re-reads the live tag set immediately before deleting, skips any candidate whose digest is still referenced, and verifies every surviving `state-*`, `wsmeta-*` and `stver-*` manifest afterwards.
 
+Verification gets a fresh 10-minute budget after deletion. Without a caller deadline, an applied purge can take up to 20 minutes by default: 10 for scanning and deleting, 10 for verification. Set `PurgeOptions.VerifyTimeout` for larger packages, or pass a context deadline to cap the whole operation. If verification fails, `Purge` returns a `*PurgeVerificationError` and keeps confirmed deletions in `report.Deleted`. `Incomplete` means a timeout or cancellation interrupted the checks; it does not mean a manifest is unreadable.
+
 ## Concurrency model
 
 OCI mutable tags are last-writer-wins and do not provide compare-and-swap semantics.

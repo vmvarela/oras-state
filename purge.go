@@ -2,7 +2,9 @@ package orasstate
 
 import (
 	"context"
+	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"slices"
 	"strconv"
@@ -13,6 +15,8 @@ import (
 // defaultPurgeGracePeriod is how long an untagged version is left alone. It
 // covers a writer that is still publishing (tag pushed after the manifest).
 const defaultPurgeGracePeriod = 10 * time.Minute
+
+const defaultPurgeVerifyTimeout = 10 * time.Minute
 
 // PurgeOptions controls Purge.
 type PurgeOptions struct {
@@ -26,6 +30,9 @@ type PurgeOptions struct {
 	// Zero falls back to Config.MaxVersions; when that is also zero no
 	// history is purged.
 	KeepPerWorkspace int
+	// VerifyTimeout bounds verification after the deletion phase. A
+	// non-positive value uses 10 minutes. The caller's deadline still applies.
+	VerifyTimeout time.Duration
 }
 
 // PurgeCandidate is a package version Purge selected for deletion.
@@ -44,6 +51,32 @@ type PurgeReport struct {
 	KeptTagged int
 }
 
+// PurgeVerificationError reports a failure after Purge finished the deletion
+// phase. The returned PurgeReport still records confirmed deletions.
+type PurgeVerificationError struct {
+	// Tag is the tag being verified, or empty if listing the surviving tags failed.
+	Tag string
+	// Incomplete means a timeout or cancellation interrupted verification.
+	Incomplete bool
+	// Err is the underlying verification failure.
+	Err error
+}
+
+func (e *PurgeVerificationError) Error() string {
+	switch {
+	case e.Incomplete && e.Tag == "":
+		return fmt.Sprintf("purge verification incomplete while listing surviving tags: %v", e.Err)
+	case e.Incomplete:
+		return fmt.Sprintf("purge verification incomplete while checking tag %q: %v", e.Tag, e.Err)
+	case e.Tag == "":
+		return fmt.Sprintf("list surviving tags after purge: %v", e.Err)
+	default:
+		return fmt.Sprintf("tag %q is unreadable after purge: %v", e.Tag, e.Err)
+	}
+}
+
+func (e *PurgeVerificationError) Unwrap() error { return e.Err }
+
 // Purge deletes unused package versions from a ghcr.io repository.
 //
 // Only ghcr.io needs this: elsewhere the registry supports manifest deletion
@@ -53,13 +86,17 @@ type PurgeReport struct {
 // Purge never removes the last tagged version of the package: GHCR rejects
 // that, and a package without tagged versions cannot be recovered in place.
 //
+// When applying, post-deletion verification has its own VerifyTimeout budget.
+// The caller's context bounds both phases. If verification fails, Purge returns
+// a *PurgeVerificationError along with a report of confirmed deletions.
+//
 // Writers must be stopped for the duration. Purge refuses to run while a live
 // lock is published, but that check is cooperation, not a fence: an OCI tag
 // has no compare-and-swap, so a writer that starts after the check can still
 // race the deletions.
-func (c *Client) Purge(ctx context.Context, opts PurgeOptions) (PurgeReport, error) {
+func (c *Client) Purge(callerCtx context.Context, opts PurgeOptions) (PurgeReport, error) {
 	var report PurgeReport
-	ctx, cancel := c.opContext(ctx)
+	ctx, cancel := c.opContext(callerCtx)
 	defer cancel()
 
 	if !c.ghcrRegistry() {
@@ -155,7 +192,13 @@ func (c *Client) Purge(ctx context.Context, opts PurgeOptions) (PurgeReport, err
 		report.Deleted = append(report.Deleted, cand)
 	}
 
-	if err := c.verifySurvivingManifests(ctx); err != nil {
+	verifyTimeout := opts.VerifyTimeout
+	if verifyTimeout <= 0 {
+		verifyTimeout = defaultPurgeVerifyTimeout
+	}
+	verifyCtx, cancelVerify := context.WithTimeout(callerCtx, verifyTimeout)
+	defer cancelVerify()
+	if err := c.verifySurvivingManifests(verifyCtx); err != nil {
 		return report, err
 	}
 	return report, nil
@@ -315,9 +358,21 @@ func hasStateTag(tags []string) bool {
 // verifySurvivingManifests re-reads every state, marker and history manifest
 // after the deletions, so a purge that broke the repository fails loudly.
 func (c *Client) verifySurvivingManifests(ctx context.Context) error {
+	failure := func(tag string, err error) error {
+		if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
+			err = fmt.Errorf("%w: %w", ctxErr, err)
+		}
+		var netErr net.Error
+		return &PurgeVerificationError{
+			Tag: tag,
+			Incomplete: errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+				(errors.As(err, &netErr) && netErr.Timeout()),
+			Err: err,
+		}
+	}
 	tags, err := listRepoTags(ctx, c.repoClient.inner)
 	if err != nil {
-		return err
+		return failure("", err)
 	}
 	for _, tag := range tags {
 		if !strings.HasPrefix(tag, stateTagPrefix) &&
@@ -327,10 +382,10 @@ func (c *Client) verifySurvivingManifests(ctx context.Context) error {
 		}
 		desc, err := resolveCopyTag(ctx, c.repoClient.inner, tag)
 		if err != nil {
-			return fmt.Errorf("tag %q is unreadable after purge: %w", tag, err)
+			return failure(tag, err)
 		}
 		if _, err := copyManifestFromDescriptor(ctx, c.repoClient.inner, desc); err != nil {
-			return fmt.Errorf("tag %q is unreadable after purge: %w", tag, err)
+			return failure(tag, err)
 		}
 	}
 	return nil
