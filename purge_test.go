@@ -3,14 +3,18 @@ package orasstate
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/oras-project/oras-go/v3"
+	"github.com/oras-project/oras-go/v3/errdef"
 )
 
 // seedManifest pushes a minimal manifest and tags it, standing in for the
@@ -49,7 +53,7 @@ func purgeVersion(id int64, digest string, tags []string, age time.Duration) git
 
 // newPurgeClient builds a client over a fake OCI repo at a ghcr.io reference
 // whose GitHub API calls are answered by handler.
-func newPurgeClient(t *testing.T, repo *fakeORASRepo, maxVersions int, handler roundTripFunc) *Client {
+func newPurgeClient(t *testing.T, repo orasRepository, maxVersions int, handler roundTripFunc) *Client {
 	t.Helper()
 	c := newTestClient(&orasRepositoryClient{
 		inner:        repo,
@@ -190,6 +194,139 @@ func TestPurge_ApplyDeletesUntaggedAndKeepsLastTagged(t *testing.T) {
 	}
 	if report.KeptTagged != 1 {
 		t.Errorf("KeptTagged = %d, want 1 (the tagged version stays)", report.KeptTagged)
+	}
+}
+
+type purgeVerificationRepo struct {
+	*fakeORASRepo
+	beforeFetch func(context.Context) error
+}
+
+func (r *purgeVerificationRepo) Fetch(ctx context.Context, desc ocispec.Descriptor) (io.ReadCloser, error) {
+	if r.beforeFetch != nil {
+		if err := r.beforeFetch(ctx); err != nil {
+			return nil, err
+		}
+	}
+	return r.fakeORASRepo.Fetch(ctx, desc)
+}
+
+func TestPurge_Verification(t *testing.T) {
+	const deletionTime = 9 * time.Minute
+	for _, tt := range []struct {
+		name                string
+		verifyTimeout       time.Duration
+		callerTimeout       time.Duration
+		readTime            time.Duration
+		cancelDuringFetch   bool
+		cancelAfterDeletion bool
+		readErr             error
+		wantErr             error
+		wantTime            time.Duration
+	}{
+		{
+			name: "fresh default budget", readTime: 6 * time.Minute, wantTime: 6 * time.Minute,
+		},
+		{
+			name: "default budget expires", readTime: 11 * time.Minute,
+			wantErr: context.DeadlineExceeded, wantTime: 10 * time.Minute,
+		},
+		{
+			name: "verification timeout", verifyTimeout: 20 * time.Second, readTime: 6 * time.Minute,
+			wantErr: context.DeadlineExceeded, wantTime: 20 * time.Second,
+		},
+		{
+			name: "caller deadline caps verification", callerTimeout: 10 * time.Minute, readTime: 6 * time.Minute,
+			wantErr: context.DeadlineExceeded, wantTime: time.Minute,
+		},
+		{
+			name: "caller cancels during read", cancelDuringFetch: true, wantErr: context.Canceled,
+		},
+		{
+			name: "caller cancels before tag listing", cancelAfterDeletion: true, wantErr: context.Canceled,
+		},
+		{
+			name:    "read timeout with live context",
+			readErr: fmt.Errorf("transport: %w", context.DeadlineExceeded), wantErr: context.DeadlineExceeded,
+		},
+		{
+			name: "missing manifest", readErr: errdef.ErrNotFound, wantErr: errdef.ErrNotFound,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				repo := &purgeVerificationRepo{fakeORASRepo: newFakeORASRepo()}
+				tag := "state-" + testWorkspaceTag(t, "default")
+				state := seedManifest(t, repo.fakeORASRepo, tag)
+				versions := []githubPackageVersion{
+					purgeVersion(7, "sha256:"+strings.Repeat("07", 32), nil, time.Hour),
+					purgeVersion(8, state.Digest.String(), []string{tag}, time.Hour),
+				}
+				parent := context.Background()
+				if tt.callerTimeout > 0 {
+					var cancel context.CancelFunc
+					parent, cancel = context.WithTimeout(parent, tt.callerTimeout)
+					defer cancel()
+				}
+				ctx, cancel := context.WithCancel(parent)
+				defer cancel()
+				c := newPurgeClient(t, repo, 0, func(r *http.Request) (*http.Response, error) {
+					if r.Method != http.MethodDelete {
+						return fakeGitHubResponse(http.StatusOK, purgeVersionsBody(versions)), nil
+					}
+					time.Sleep(deletionTime)
+					if tt.cancelAfterDeletion {
+						cancel()
+					}
+					repo.beforeFetch = func(ctx context.Context) error {
+						if tt.cancelDuringFetch {
+							cancel()
+							return ctx.Err()
+						}
+						if tt.readTime > 0 {
+							select {
+							case <-time.After(tt.readTime):
+							case <-ctx.Done():
+								return ctx.Err()
+							}
+						}
+						return tt.readErr
+					}
+					return fakeGitHubResponse(http.StatusNoContent, ""), nil
+				})
+
+				start := time.Now()
+				report, err := c.Purge(ctx, PurgeOptions{Apply: true, VerifyTimeout: tt.verifyTimeout})
+				if len(report.Deleted) != 1 || report.Deleted[0].VersionID != 7 {
+					t.Errorf("report.Deleted = %+v, want version 7", report.Deleted)
+				}
+				if elapsed := time.Since(start) - deletionTime; elapsed != tt.wantTime {
+					t.Errorf("verification took %v, want %v", elapsed, tt.wantTime)
+				}
+				if !errors.Is(err, tt.wantErr) {
+					t.Fatalf("Purge error = %v, want %v", err, tt.wantErr)
+				}
+				if tt.wantErr == nil {
+					return
+				}
+				var verifyErr *PurgeVerificationError
+				incomplete := tt.wantErr != errdef.ErrNotFound
+				wantTag := tag
+				message := "is unreadable after purge"
+				if incomplete {
+					message = "verification incomplete"
+				}
+				if tt.cancelAfterDeletion {
+					wantTag = ""
+					message = "verification incomplete while listing"
+				}
+				if !errors.As(err, &verifyErr) || verifyErr.Incomplete != incomplete || verifyErr.Tag != wantTag ||
+					!strings.Contains(err.Error(), message) {
+					t.Errorf("Purge error = %T (%v), want verification error for tag %q with Incomplete=%t and %q",
+						err, err, wantTag, incomplete, message)
+				}
+			})
+		})
 	}
 }
 
