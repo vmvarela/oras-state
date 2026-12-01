@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -241,6 +242,7 @@ func TestPurge_Verification(t *testing.T) {
 		},
 		{
 			name: "caller cancels during read", cancelDuringFetch: true, wantErr: context.Canceled,
+			readErr: io.ErrUnexpectedEOF,
 		},
 		{
 			name: "caller cancels before tag listing", cancelAfterDeletion: true, wantErr: context.Canceled,
@@ -248,6 +250,10 @@ func TestPurge_Verification(t *testing.T) {
 		{
 			name:    "read timeout with live context",
 			readErr: fmt.Errorf("transport: %w", context.DeadlineExceeded), wantErr: context.DeadlineExceeded,
+		},
+		{
+			name:    "transport timeout with live context",
+			readErr: fmt.Errorf("transport: %w", os.ErrDeadlineExceeded), wantErr: os.ErrDeadlineExceeded,
 		},
 		{
 			name: "missing manifest", readErr: errdef.ErrNotFound, wantErr: errdef.ErrNotFound,
@@ -281,7 +287,6 @@ func TestPurge_Verification(t *testing.T) {
 					repo.beforeFetch = func(ctx context.Context) error {
 						if tt.cancelDuringFetch {
 							cancel()
-							return ctx.Err()
 						}
 						if tt.readTime > 0 {
 							select {
@@ -305,6 +310,9 @@ func TestPurge_Verification(t *testing.T) {
 				}
 				if !errors.Is(err, tt.wantErr) {
 					t.Fatalf("Purge error = %v, want %v", err, tt.wantErr)
+				}
+				if tt.readErr != nil && !errors.Is(err, tt.readErr) {
+					t.Errorf("Purge error = %v, want original read error %v", err, tt.readErr)
 				}
 				if tt.wantErr == nil {
 					return

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net"
 	"net/http"
 	"slices"
 	"strconv"
@@ -361,10 +362,12 @@ func (c *Client) verifySurvivingManifests(ctx context.Context) error {
 		if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
 			err = fmt.Errorf("%w: %w", ctxErr, err)
 		}
+		var netErr net.Error
 		return &PurgeVerificationError{
-			Tag:        tag,
-			Incomplete: errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled),
-			Err:        err,
+			Tag: tag,
+			Incomplete: errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+				(errors.As(err, &netErr) && netErr.Timeout()),
+			Err: err,
 		}
 	}
 	tags, err := listRepoTags(ctx, c.repoClient.inner)
