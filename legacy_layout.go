@@ -58,6 +58,9 @@ func (wc *workspaceClient) checkLegacyWorkspace(ctx context.Context) (workspaceO
 		if name := m.Annotations[annotationWorkspace]; name != "" && name != wc.stateID {
 			return obs, fmt.Errorf("workspace identity mismatch at tag %q", tag)
 		}
+		if tag == wc.stateTag {
+			obs.stateManifest = &m
+		}
 	}
 	return obs, nil
 }
