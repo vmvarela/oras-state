@@ -1188,7 +1188,7 @@ func TestRetagToUnlocked_NoBlindReplayAfterTransientResponse(t *testing.T) {
 	wc := newRemoteClient(&orasRepositoryClient{inner: hook, repository: "example.com/test/repo"}, "default")
 
 	errCh := make(chan error, 1)
-	go func() { errCh <- wc.retagToUnlocked(ctx, lockDesc.Digest.String()) }()
+	go func() { errCh <- wc.retagToUnlocked(ctx, lockDesc.Digest.String(), false) }()
 
 	select {
 	case <-gate.firstObserved:
@@ -1364,7 +1364,7 @@ func TestRetagToUnlocked_KeepsDocumentedPrePush404Window(t *testing.T) {
 
 	// Cold start: no lock tag; the marker write hits the pre-push 404 once
 	// and must still succeed on the bounded retry.
-	if err := wc.retagToUnlocked(ctx, ""); err != nil {
+	if err := wc.retagToUnlocked(ctx, "", false); err != nil {
 		t.Fatalf("retagToUnlocked: %v", err)
 	}
 	hook.mu.Lock()
