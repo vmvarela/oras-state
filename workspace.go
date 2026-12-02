@@ -82,20 +82,22 @@ func validateWorkspaceMarker(m ocispec.Manifest, tag, workspace string) error {
 }
 
 // workspaceObservation is the per-operation view of the repository listing.
-// It is neither CAS nor authoritative absence: tags can move after the listing.
+// It is neither CAS nor authoritative absence: tags can move after observation.
 type workspaceObservation struct {
 	statePresent  bool
 	markerPresent bool
 	tagsListed    bool
 	reservedTags  []string
+	stateManifest *ocispec.Manifest
 }
 
 // checkWorkspace is a preflight, NOT CAS. It neither fences old binaries nor
-// closes the existing verify-to-write window. Never cache its registry result:
+// closes the existing verify-to-write window. Its result is per-operation:
 // tag names are checked repo-wide, and annotations only for own mutable tags.
 //
 // It returns the listing-derived observation so callers can reuse current-tag
-// and marker presence without a second listing. Marker manifests are NOT read
+// and marker presence without a second listing. Get may reuse the observed
+// state manifest; nil means unobserved, not absent. Marker manifests are NOT read
 // here: the marker is validated only where it is used as evidence or deleted,
 // so Unlock/VerifyLock/history reads stay usable on marker-only state.
 func (wc *workspaceClient) checkWorkspace(ctx context.Context) (workspaceObservation, error) {
@@ -127,7 +129,7 @@ func (wc *workspaceClient) checkWorkspace(ctx context.Context) (workspaceObserva
 		default:
 			continue
 		}
-		name, err := workspaceNameFromTag(ctx, wc.client.repoClient, tag)
+		name, manifest, err := workspaceIdentityFromTag(ctx, wc.client.repoClient, tag)
 		if isNotFound(err) {
 			// Concurrent deletion: no object remains to inspect.
 			continue
@@ -137,6 +139,9 @@ func (wc *workspaceClient) checkWorkspace(ctx context.Context) (workspaceObserva
 		}
 		if name != wc.stateID {
 			return obs, fmt.Errorf("workspace identity mismatch at tag %q; stop writers and restore verified metadata", tag)
+		}
+		if tag == wc.stateTag {
+			obs.stateManifest = &manifest
 		}
 	}
 	return obs, nil

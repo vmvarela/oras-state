@@ -215,6 +215,7 @@ type workspaceClient struct {
 	unlockedTag    string
 	markerTag      string
 	ghcrCache      *ghcrVersionCache
+	manifest       *ocispec.Manifest
 }
 
 // newWorkspaceClient creates a workspaceClient for the given stateID (workspace name).
@@ -261,9 +262,11 @@ func (c *Client) Get(ctx context.Context, stateID string) ([]byte, error) {
 	ctx, cancel := c.opContext(ctx)
 	defer cancel()
 	wc := newWorkspaceClient(c, stateID)
-	if _, err := wc.checkWorkspace(ctx); err != nil {
+	obs, err := wc.checkWorkspace(ctx)
+	if err != nil {
 		return nil, err
 	}
+	wc.manifest = obs.stateManifest
 	return wc.get(ctx)
 }
 
@@ -287,7 +290,13 @@ func (c *Client) checkStateSize(size int) error {
 }
 
 func (wc *workspaceClient) get(ctx context.Context) ([]byte, error) {
-	data, err := wc.readStateReference(ctx, wc.stateTag)
+	var data []byte
+	var err error
+	if wc.manifest != nil {
+		data, err = wc.readStateManifest(ctx, wc.stateTag, *wc.manifest)
+	} else {
+		data, err = wc.readStateReference(ctx, wc.stateTag)
+	}
 	if err != nil {
 		if isNotFound(err) && !isMissingContent(err) {
 			// The tag itself is absent. In the hashed layout the marker is

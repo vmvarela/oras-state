@@ -188,6 +188,8 @@ See the [conditional-write investigation](docs/oci-cas-investigation.md) for the
 
 `oras-state` therefore does **not** claim strict distributed CAS locking. It uses generation-aware lock metadata, ownership verification, bounded observation after ambiguous writes, and fail-closed behavior where blindly retrying a mutable tag could overwrite another writer.
 
+`Get` uses the state manifest it validated during preflight, so it can return that state even if the tag moves before the blob is read. Versioned `Put` still reads the current version after checking the workspace marker (in the hashed layout) and preparing the payload. This keeps version selection closer to publication without making it atomic. Callers must still coordinate concurrent writers.
+
 In particular, `ErrMutableTagMoved` means a mutable tag moved or became ambiguous and the caller should stop rather than retry the publication blindly.
 
 When a registry cannot delete the lock manifest, `Unlock` retags to an unlocked marker. If verification still sees the previous lock digest confirmed just before the retag, `Unlock` retries only the read (up to three reads total, within the caller's context). An unexpected digest or failure to observe the marker within that limit returns an error without another retag. This does not apply when taking over an expired lock.
