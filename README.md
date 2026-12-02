@@ -100,7 +100,8 @@ func updateState(ctx context.Context, client *orasstate.Client, workspace, opera
 `Lock` and `Unlock` require a non-empty ID. `LockTTL` sets a fixed lease; it does not renew, and `0` means no automatic expiry.
 Set a positive TTL longer than your longest expected run: `VerifyLock` checks the stored expiry.
 If a registry cannot delete the lock manifest, `Unlock` retags to an unlocked marker.
-When verification still sees the previous lock digest, it retries only the read (at most three reads total), never the retag; this does not apply to expired-lock takeover.
+If verification sees the previous lock digest, `Unlock` retries only the read (at most three reads total), and only if it confirmed that digest immediately before the retag.
+An unexpected digest fails verification without another retag. Expired-lock takeover does not use this stale-read retry.
 
 Locks are cooperative: `VerifyLock` cannot fence a rival writer or make a later `Put` atomic.
 OCI tags are last-writer-wins, not [compare-and-swap](docs/oci-cas-investigation.md).
@@ -116,7 +117,10 @@ Generation-aware lock metadata and bounded read-back checks help detect ambiguou
 - **Recovery marker:** The first hashed `Put` writes a `wsmeta-` marker before state. A marker write failure aborts publication; a later initialization failure leaves the marker, and `Get`, `Put`, and `Lock` refuse to treat marker-only state as new. The marker is not a transaction or fence and cannot detect state lost before the workspace was marked. Locking, unlocking, and history reads do not create or require it.
 - **Listing:** In the hashed layout, `List` reads only the manifests for `state-` and `wsmeta-` tags to find names. It checks the naming of history, lock, and unlock tags without reading their content; operations using those manifests still validate them.
 - **Existence:** `WorkspaceExists` probes one workspace's own tags and does not validate the layout of the whole repository. A negative legacy probe for `default` falls back to `List` to check for the implicit default of an empty repository. Legacy `List` checks at most 16 version-shaped candidates per base; it can omit a literal name that `WorkspaceExists` finds.
-- **Deletion:** Recover missing state if you can; use `Delete` only to deliberately remove current state and reset the marker. Use `DeleteWorkspace` to remove locks, unlocked markers, and history as well. In the hashed layout both validate and pin the marker first and delete it last so an earlier failure leaves evidence for recovery.
+- **Deletion:** Recover missing state if you can. Stop all writers to the workspace before either operation.
+  - `Delete` removes current state and resets the workspace marker. It does not scan history, but deleting a manifest also removes any history tags that point to the same digest.
+  - `DeleteWorkspace` also removes history and locks, even active locks, without checking who holds them. On GHCR, it may leave an empty `unlocked-*` marker because GHCR won't delete the last tagged version.
+  - In the hashed layout, both operations validate and pin the workspace marker first and delete it last, so an earlier failure leaves evidence for recovery.
 
 ## Read-only state history
 
