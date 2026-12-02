@@ -120,6 +120,10 @@ type Config struct {
 	Compression bool // gzip when true
 	// LockTTL is the lock lease duration; 0 means locks never expire.
 	LockTTL time.Duration
+	// LockStabilityDelay is the wait between the first and second lock-tag
+	// reads in Lock. Values <= 0 use the 100 ms default. Lower it only when
+	// lock latency matters more than the race-detection window.
+	LockStabilityDelay time.Duration
 	// MaxVersions is the target number of retained state versions. A value
 	// <= 0 stops publishing version history (already-published history can
 	// remain readable). Retention is best-effort: legacy or ambiguous

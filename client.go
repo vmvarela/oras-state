@@ -70,11 +70,12 @@ const defaultMaxStateSize int64 = 256 * 1024 * 1024
 // ponytail: fixed 1 MiB cap; raise if OCI manifests ever legitimately exceed it.
 const maxManifestSize int64 = 1 << 20
 
-// lockStabilityDelay is the wait between the first and second lock-tag reads
-// in lock(). It widens the observed window enough to catch a rival that tags
-// between our first verification and the stability re-read, without adding a
-// noticeable latency to lock acquisition.
-const lockStabilityDelay = 100 * time.Millisecond
+// defaultLockStabilityDelay is the default wait between the first and second
+// lock-tag reads in lock(). It widens the observed window enough to catch a
+// rival that tags between our first verification and the stability re-read,
+// without adding a noticeable latency to lock acquisition. Callers override
+// it through Config.LockStabilityDelay.
+const defaultLockStabilityDelay = 100 * time.Millisecond
 
 // lockCleanupTimeout bounds the lock-tag cleanup that runs with a context
 // detached from the caller's: by the time cleanup runs, the caller's context
@@ -923,6 +924,15 @@ func (c *Client) DeleteWorkspace(ctx context.Context, stateID string) error {
 	return nil
 }
 
+// effectiveLockStabilityDelay returns the configured stability wait, falling
+// back to the default when unset or non-positive.
+func (c *Client) effectiveLockStabilityDelay() time.Duration {
+	if c.config.LockStabilityDelay > 0 {
+		return c.config.LockStabilityDelay
+	}
+	return defaultLockStabilityDelay
+}
+
 // Lock acquires a lock for the given stateID. Returns the lock ID on success.
 func (c *Client) Lock(ctx context.Context, stateID string, info LockInfo) (string, error) {
 	ctx, cancel := c.opContext(ctx)
@@ -1087,7 +1097,7 @@ func (wc *workspaceClient) lock(ctx context.Context, info *LockInfo) (string, er
 	// This narrows the race window but does NOT eliminate it: a rival can
 	// still win immediately after this second read. Generation + read-back is
 	// a mitigation, not strong mutual exclusion.
-	timer := time.NewTimer(lockStabilityDelay)
+	timer := time.NewTimer(wc.client.effectiveLockStabilityDelay())
 	defer timer.Stop()
 	select {
 	case <-ctx.Done():

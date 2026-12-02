@@ -3,10 +3,12 @@ package orasstate
 import (
 	"context"
 	"fmt"
+	"slices"
 	"strings"
 
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	orasProperties "github.com/oras-project/oras-go/v3/registry/remote/properties"
+	"golang.org/x/sync/errgroup"
 )
 
 // workspaceIDFromTag distinguishes provider tags from unrelated OCI artifacts.
@@ -100,6 +102,10 @@ type workspaceObservation struct {
 // state manifest; nil means unobserved, not absent. Marker manifests are NOT read
 // here: the marker is validated only where it is used as evidence or deleted,
 // so Unlock/VerifyLock/history reads stay usable on marker-only state.
+//
+// The state/lock/unlocked identity reads are independent and run in parallel.
+// When several fail, the first to return is reported: the sequential
+// short-circuit is lost, but the cost stays bounded at three reads.
 func (wc *workspaceClient) checkWorkspace(ctx context.Context) (workspaceObservation, error) {
 	if wc.client.config.WorkspaceLayout == WorkspaceLayoutLegacy {
 		return wc.checkLegacyWorkspace(ctx)
@@ -118,6 +124,7 @@ func (wc *workspaceClient) checkWorkspace(ctx context.Context) (workspaceObserva
 		tagsListed:   true,
 		reservedTags: tags,
 	}
+	var identityTags []string
 	for _, tag := range tags {
 		switch tag {
 		case wc.stateTag:
@@ -129,20 +136,38 @@ func (wc *workspaceClient) checkWorkspace(ctx context.Context) (workspaceObserva
 		default:
 			continue
 		}
-		name, manifest, err := workspaceIdentityFromTag(ctx, wc.client.repoClient, tag)
-		if isNotFound(err) {
-			// Concurrent deletion: no object remains to inspect.
-			continue
+		// Dedup so a listing with repeated tags never launches two
+		// goroutines writing obs.stateManifest.
+		if !slices.Contains(identityTags, tag) {
+			identityTags = append(identityTags, tag)
 		}
-		if err != nil {
-			return obs, err
-		}
-		if name != wc.stateID {
-			return obs, fmt.Errorf("workspace identity mismatch at tag %q; stop writers and restore verified metadata", tag)
-		}
-		if tag == wc.stateTag {
-			obs.stateManifest = &manifest
-		}
+	}
+
+	g, gctx := errgroup.WithContext(ctx)
+	g.SetLimit(10)
+	for _, tag := range identityTags {
+		g.Go(func() error {
+			name, manifest, err := workspaceIdentityFromTag(gctx, wc.client.repoClient, tag)
+			if isNotFound(err) {
+				// Concurrent deletion: no object remains to inspect.
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			if name != wc.stateID {
+				return fmt.Errorf("workspace identity mismatch at tag %q; stop writers and restore verified metadata", tag)
+			}
+			// Only the state goroutine writes obs.stateManifest; g.Wait
+			// orders it before any caller reads the observation.
+			if tag == wc.stateTag {
+				obs.stateManifest = &manifest
+			}
+			return nil
+		})
+	}
+	if err := g.Wait(); err != nil {
+		return obs, err
 	}
 	return obs, nil
 }
