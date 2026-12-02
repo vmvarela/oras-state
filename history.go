@@ -9,6 +9,7 @@ import (
 	"time"
 
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"golang.org/x/sync/errgroup"
 )
 
 // ErrStateVersionNotFound is returned by GetVersion when the requested
@@ -32,7 +33,8 @@ type StateVersion struct {
 //
 // Every returned manifest is verified to belong to stateID. A malformed
 // version annotation fails the operation rather than returning ambiguous
-// history. Concurrently deleted versions are skipped.
+// history. Concurrently deleted versions are skipped. Manifests are read in
+// parallel, bounded at 10; the first failure aborts the listing.
 func (c *Client) ListVersions(ctx context.Context, stateID string) ([]StateVersion, error) {
 	ctx, cancel := c.opContext(ctx)
 	defer cancel()
@@ -52,33 +54,48 @@ func (c *Client) ListVersions(ctx context.Context, stateID string) ([]StateVersi
 	}
 	slices.Sort(versions)
 
-	out := make([]StateVersion, 0, len(versions))
-	for _, version := range versions {
+	entries := make([]*StateVersion, len(versions))
+	group, groupCtx := errgroup.WithContext(ctx)
+	group.SetLimit(10)
+	for i, version := range versions {
 		reference := wc.versionTagFor(version)
-		fm, desc, err := wc.fetchManifestWithDesc(ctx, reference)
-		if err != nil {
-			if isNotFound(err) && !isMissingContent(err) {
-				continue
-			}
-			return nil, err
-		}
-		if err := validateHistoricalManifest(fm, reference, version); err != nil {
-			return nil, err
-		}
-
-		var updatedAt time.Time
-		if raw := fm.Annotations[annotationUpdatedAt]; raw != "" {
-			updatedAt, err = time.Parse(time.RFC3339Nano, raw)
+		group.Go(func() error {
+			fm, desc, err := wc.fetchManifestWithDesc(groupCtx, reference)
 			if err != nil {
-				return nil, fmt.Errorf("invalid updated_at annotation for state version %d: %w", version, err)
+				if isNotFound(err) && !isMissingContent(err) {
+					return nil
+				}
+				return err
 			}
-		}
+			if err := validateHistoricalManifest(fm, reference, version); err != nil {
+				return err
+			}
 
-		out = append(out, StateVersion{
-			Version:   version,
-			UpdatedAt: updatedAt,
-			Digest:    desc.Digest.String(),
+			var updatedAt time.Time
+			if raw := fm.Annotations[annotationUpdatedAt]; raw != "" {
+				updatedAt, err = time.Parse(time.RFC3339Nano, raw)
+				if err != nil {
+					return fmt.Errorf("invalid updated_at annotation for state version %d: %w", version, err)
+				}
+			}
+
+			entries[i] = &StateVersion{
+				Version:   version,
+				UpdatedAt: updatedAt,
+				Digest:    desc.Digest.String(),
+			}
+			return nil
 		})
+	}
+	if err := group.Wait(); err != nil {
+		return nil, err
+	}
+
+	out := make([]StateVersion, 0, len(versions))
+	for _, entry := range entries {
+		if entry != nil {
+			out = append(out, *entry)
+		}
 	}
 	return out, nil
 }

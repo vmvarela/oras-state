@@ -1603,23 +1603,39 @@ func (wc *workspaceClient) currentStateVersion(ctx context.Context) (int, error)
 	return slices.Max(existing), nil
 }
 
-// verifiedVersions is listExistingVersions minus tags whose manifest belongs
-// to another workspace; 404s are skipped.
+// verifiedVersions returns the existing version tags whose manifests belong to
+// the workspace. 404s are skipped; a manifest that belongs to another workspace
+// fails the operation. Manifests are read in parallel, bounded at 10.
 func (wc *workspaceClient) verifiedVersions(ctx context.Context) ([]int, error) {
 	versions, err := wc.listExistingVersions(ctx)
 	if err != nil {
 		return nil, err
 	}
+	keep := make([]bool, len(versions))
+	group, groupCtx := errgroup.WithContext(ctx)
+	group.SetLimit(10)
+	for i, v := range versions {
+		tag := wc.versionTagFor(v)
+		group.Go(func() error {
+			_, _, err := wc.fetchManifestWithDesc(groupCtx, tag)
+			if isNotFound(err) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			keep[i] = true
+			return nil
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return nil, err
+	}
 	verified := versions[:0]
-	for _, v := range versions {
-		_, _, err := wc.fetchManifestWithDesc(ctx, wc.versionTagFor(v))
-		if isNotFound(err) {
-			continue
+	for i, v := range versions {
+		if keep[i] {
+			verified = append(verified, v)
 		}
-		if err != nil {
-			return nil, err
-		}
-		verified = append(verified, v)
 	}
 	return verified, nil
 }
@@ -2189,13 +2205,17 @@ func (c *Client) workspaceTagFor(workspace string) string {
 // Pre:  ctx is non-nil; repo is non-nil with a valid inner repository.
 // Post: returns sorted, deduplicated original names from verified manifest
 // annotations. Returns nil (not an error) if no workspaces exist. Legacy or
-// ambiguous identities fail closed.
+// ambiguous identities fail closed. Identity manifests are read in parallel,
+// bounded at 10; the first failure aborts the listing.
 func listWorkspacesFromTags(ctx context.Context, repo *orasRepositoryClient) ([]string, error) {
 	tags, err := reservedWorkspaceTags(ctx, repo)
 	if err != nil {
 		return nil, err
 	}
 	var out []string
+	var mu sync.Mutex
+	group, groupCtx := errgroup.WithContext(ctx)
+	group.SetLimit(10)
 	for _, tag := range tags {
 		// Only state-* and wsmeta-* tags represent live or interrupted
 		// workspaces; history (stver-*) and lock (locked-*, unlocked-*) tags
@@ -2205,19 +2225,27 @@ func listWorkspacesFromTags(ctx context.Context, repo *orasRepositoryClient) ([]
 		if !isMarker && !strings.HasPrefix(tag, stateTagPrefix) {
 			continue
 		}
-		name, m, err := workspaceIdentityFromTag(ctx, repo, tag)
-		if isNotFound(err) && !isMissingContent(err) {
-			continue
-		}
-		if err != nil {
-			return nil, err
-		}
-		if isMarker {
-			if err := validateWorkspaceMarker(m, tag, name); err != nil {
-				return nil, err
+		group.Go(func() error {
+			name, m, err := workspaceIdentityFromTag(groupCtx, repo, tag)
+			if isNotFound(err) && !isMissingContent(err) {
+				return nil
 			}
-		}
-		out = append(out, name)
+			if err != nil {
+				return err
+			}
+			if isMarker {
+				if err := validateWorkspaceMarker(m, tag, name); err != nil {
+					return err
+				}
+			}
+			mu.Lock()
+			out = append(out, name)
+			mu.Unlock()
+			return nil
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return nil, err
 	}
 	slices.Sort(out)
 	return slices.Compact(out), nil
