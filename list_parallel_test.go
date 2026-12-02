@@ -8,10 +8,11 @@ import (
 	"strings"
 	"sync"
 	"testing"
-	"time"
+	"testing/synctest"
 
 	digest "github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/oras-project/oras-go/v3/errdef"
 )
 
 // ─── Deterministic parallelism gates ─────────────────────────────────────────
@@ -86,67 +87,97 @@ func (r *gatedRepo) release(reference string) {
 	}
 }
 
-// waitGated blocks until n gated reads have reached the gate, proving they are
-// in flight at once, and returns the arrival order.
-func waitGated(t *testing.T, repo *gatedRepo, n int) []string {
+// drainStarted reads n already-started reads. Call it only after synctest.Wait,
+// when every goroutine is blocked and the started channel is quiescent.
+func drainStarted(t *testing.T, repo *gatedRepo, n int) []string {
 	t.Helper()
-	deadline := time.Now().Add(2 * time.Second)
 	started := make([]string, 0, n)
-	for len(started) < n {
+	for i := 0; i < n; i++ {
 		select {
 		case reference := <-repo.started:
 			started = append(started, reference)
-		case <-time.After(time.Until(deadline)):
-			t.Fatalf("only %d of %d gated reads started", len(started), n)
+		default:
+			t.Fatalf("only %d of %d gated reads started", i, n)
 		}
 	}
 	return started
 }
 
-// releaseReverse finishes the gated reads in the opposite order of arrival, so
-// results completed out of order must still be returned deterministically.
-func releaseReverse(repo *gatedRepo, started []string) {
-	for i := len(started) - 1; i >= 0; i-- {
-		repo.release(started[i])
+// runOrdered starts run, waits until every expected read is blocked, then
+// releases the references in the given order and waits for each to finish.
+// Passing the expected output order reversed makes completion order the
+// opposite of the returned order.
+func runOrdered(t *testing.T, gate *gatedRepo, releaseOrder []string, run func() error) {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- run() }()
+
+	synctest.Wait()
+	started := drainStarted(t, gate, len(releaseOrder))
+	if extra := len(gate.started); extra != 0 {
+		t.Fatalf("%d unexpected extra reads started", extra)
+	}
+	got := slices.Clone(started)
+	want := slices.Clone(releaseOrder)
+	slices.Sort(got)
+	slices.Sort(want)
+	if !slices.Equal(got, want) {
+		t.Fatalf("started reads = %v, want %v", started, releaseOrder)
+	}
+
+	for _, reference := range releaseOrder {
+		gate.release(reference)
+		synctest.Wait()
+	}
+	if err := <-done; err != nil {
+		t.Fatalf("operation: %v", err)
 	}
 }
 
-// boundedRepo counts Resolve calls matching prefixes and holds each one for a
-// short delay so a bounded worker pool must overlap them.
-type boundedRepo struct {
+// runBounded proves that a 12-read operation starts exactly ten reads, blocks
+// the rest until one finishes, and then starts the remaining two.
+func runBounded(t *testing.T, gate *gatedRepo, run func() error) {
+	t.Helper()
+	done := make(chan error, 1)
+	go func() { done <- run() }()
+
+	synctest.Wait()
+	first := drainStarted(t, gate, 10)
+	if extra := len(gate.started); extra != 0 {
+		t.Fatalf("%d reads started beyond the limit of 10", extra)
+	}
+	for _, reference := range first {
+		gate.release(reference)
+	}
+	synctest.Wait()
+
+	second := drainStarted(t, gate, 2)
+	if extra := len(gate.started); extra != 0 {
+		t.Fatalf("%d unexpected extra reads started", extra)
+	}
+	for _, reference := range second {
+		gate.release(reference)
+	}
+	synctest.Wait()
+	if err := <-done; err != nil {
+		t.Fatalf("operation: %v", err)
+	}
+}
+
+// ─── Test doubles for 404 paths ──────────────────────────────────────────────
+
+// missingRefRepo advertises every tag through Tags but fails Resolve for the
+// selected references, exercising the pure-404 skip without deleting the tag.
+type missingRefRepo struct {
 	orasRepository
-	prefixes []string
-	delay    time.Duration
-	mu       sync.Mutex
-	current  int
-	max      int
+	missing map[string]bool
 }
 
-func (r *boundedRepo) Resolve(ctx context.Context, reference string) (ocispec.Descriptor, error) {
-	if !matchesAnyPrefix(reference, r.prefixes) {
-		return r.orasRepository.Resolve(ctx, reference)
+func (r *missingRefRepo) Resolve(ctx context.Context, reference string) (ocispec.Descriptor, error) {
+	if r.missing[reference] {
+		return ocispec.Descriptor{}, errdef.ErrNotFound
 	}
-
-	r.mu.Lock()
-	r.current++
-	if r.current > r.max {
-		r.max = r.current
-	}
-	r.mu.Unlock()
-	defer func() {
-		r.mu.Lock()
-		r.current--
-		r.mu.Unlock()
-	}()
-
-	time.Sleep(r.delay)
 	return r.orasRepository.Resolve(ctx, reference)
-}
-
-func (r *boundedRepo) maxConcurrent() int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	return r.max
 }
 
 // ─── Seeding ─────────────────────────────────────────────────────────────────
@@ -191,6 +222,35 @@ func corruptTag(t *testing.T, ctx context.Context, fake *fakeORASRepo, reference
 	}
 }
 
+// tagWithoutBlob leaves the tag resolvable but its manifest content missing,
+// which is the missing-content case that must fail closed except in
+// verifiedVersions.
+func tagWithoutBlob(t *testing.T, ctx context.Context, fake *fakeORASRepo, reference string) {
+	t.Helper()
+	desc := ocispec.Descriptor{Digest: digest.FromString("missing blob for " + reference), Size: 1}
+	if err := fake.Tag(ctx, desc, reference); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func workspaceRefs(c *Client, n int) []string {
+	refs := make([]string, 0, 2*n)
+	for i := n - 1; i >= 0; i-- {
+		wc := newWorkspaceClient(c, fmt.Sprintf("ws-%02d", i))
+		refs = append(refs, wc.stateTag, wc.markerTag)
+	}
+	return refs
+}
+
+func versionRefs(c *Client, workspace string, n int) []string {
+	wc := newWorkspaceClient(c, workspace)
+	refs := make([]string, 0, n)
+	for version := n; version >= 1; version-- {
+		refs = append(refs, wc.versionTagFor(version))
+	}
+	return refs
+}
+
 // ─── List workspaces ─────────────────────────────────────────────────────────
 
 func TestListWorkspacesFromTagsParallelAndOrdered(t *testing.T) {
@@ -198,50 +258,40 @@ func TestListWorkspacesFromTagsParallelAndOrdered(t *testing.T) {
 	fake := newFakeORASRepo()
 	seedWorkspaces(t, ctx, fake, 4)
 	gate := newGatedRepo(fake, stateTagPrefix, markerTagPrefix)
+	c := newTestClient(&orasRepositoryClient{inner: gate})
 
-	type result struct {
-		names []string
-		err   error
-	}
-	done := make(chan result, 1)
-	go func() {
-		names, err := listWorkspacesFromTags(ctx, &orasRepositoryClient{inner: gate})
-		done <- result{names: names, err: err}
-	}()
+	synctest.Test(t, func(t *testing.T) {
+		var names []string
+		runOrdered(t, gate, workspaceRefs(c, 4), func() error {
+			var err error
+			names, err = listWorkspacesFromTags(ctx, &orasRepositoryClient{inner: gate})
+			return err
+		})
 
-	started := waitGated(t, gate, 8) // 4 state + 4 marker tags
-	releaseReverse(gate, started)
-
-	got := <-done
-	if got.err != nil {
-		t.Fatalf("listWorkspacesFromTags: %v", got.err)
-	}
-	want := []string{"ws-00", "ws-01", "ws-02", "ws-03"}
-	if !slices.Equal(got.names, want) {
-		t.Fatalf("workspaces = %v, want %v", got.names, want)
-	}
+		want := []string{"ws-00", "ws-01", "ws-02", "ws-03"}
+		if !slices.Equal(names, want) {
+			t.Fatalf("workspaces = %v, want %v", names, want)
+		}
+	})
 }
 
 func TestListWorkspacesFromTagsBoundedAtTen(t *testing.T) {
 	ctx := context.Background()
 	fake := newFakeORASRepo()
 	seedWorkspaces(t, ctx, fake, 6) // 12 identity tags
-	repo := &boundedRepo{
-		orasRepository: fake,
-		prefixes:       []string{stateTagPrefix, markerTagPrefix},
-		delay:          2 * time.Millisecond,
-	}
+	gate := newGatedRepo(fake, stateTagPrefix, markerTagPrefix)
 
-	names, err := listWorkspacesFromTags(ctx, &orasRepositoryClient{inner: repo})
-	if err != nil {
-		t.Fatalf("listWorkspacesFromTags: %v", err)
-	}
-	if len(names) != 6 {
-		t.Fatalf("workspaces = %v, want 6", names)
-	}
-	if max := repo.maxConcurrent(); max != 10 {
-		t.Fatalf("max concurrent identity reads = %d, want 10", max)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		var names []string
+		runBounded(t, gate, func() error {
+			var err error
+			names, err = listWorkspacesFromTags(ctx, &orasRepositoryClient{inner: gate})
+			return err
+		})
+		if len(names) != 6 {
+			t.Fatalf("workspaces = %v, want 6", names)
+		}
+	})
 }
 
 func TestListWorkspacesFromTagsFailsClosedUnderParallelism(t *testing.T) {
@@ -255,6 +305,37 @@ func TestListWorkspacesFromTagsFailsClosedUnderParallelism(t *testing.T) {
 	}
 }
 
+func TestListWorkspacesFromTagsSkipsMissingTags(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeORASRepo()
+	seedWorkspaces(t, ctx, fake, 3)
+	wc := newWorkspaceClient(newTestClient(&orasRepositoryClient{inner: fake}), "ws-01")
+	repo := &missingRefRepo{
+		orasRepository: fake,
+		missing:        map[string]bool{wc.stateTag: true, wc.markerTag: true},
+	}
+
+	names, err := listWorkspacesFromTags(ctx, &orasRepositoryClient{inner: repo})
+	if err != nil {
+		t.Fatalf("listWorkspacesFromTags: %v", err)
+	}
+	want := []string{"ws-00", "ws-02"}
+	if !slices.Equal(names, want) {
+		t.Fatalf("workspaces = %v, want %v", names, want)
+	}
+}
+
+func TestListWorkspacesFromTagsFailsClosedOnMissingContent(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeORASRepo()
+	seedWorkspaces(t, ctx, fake, 3)
+	tagWithoutBlob(t, ctx, fake, newWorkspaceClient(newTestClient(&orasRepositoryClient{inner: fake}), "ws-01").stateTag)
+
+	if _, err := listWorkspacesFromTags(ctx, &orasRepositoryClient{inner: fake}); err == nil {
+		t.Fatal("expected List to fail closed on missing manifest content")
+	}
+}
+
 // ─── List versions ───────────────────────────────────────────────────────────
 
 func TestListVersionsParallelAndOrdered(t *testing.T) {
@@ -264,56 +345,46 @@ func TestListVersionsParallelAndOrdered(t *testing.T) {
 	gate := newGatedRepo(fake, stateVersionTagPrefix)
 	c := newTestClient(&orasRepositoryClient{inner: gate})
 
-	type result struct {
-		versions []StateVersion
-		err      error
-	}
-	done := make(chan result, 1)
-	go func() {
-		versions, err := c.ListVersions(ctx, "default")
-		done <- result{versions: versions, err: err}
-	}()
+	synctest.Test(t, func(t *testing.T) {
+		var versions []StateVersion
+		runOrdered(t, gate, versionRefs(c, "default", 8), func() error {
+			var err error
+			versions, err = c.ListVersions(ctx, "default")
+			return err
+		})
 
-	started := waitGated(t, gate, 8)
-	releaseReverse(gate, started)
-
-	got := <-done
-	if got.err != nil {
-		t.Fatalf("ListVersions: %v", got.err)
-	}
-	if len(got.versions) != 8 {
-		t.Fatalf("ListVersions returned %d versions, want 8", len(got.versions))
-	}
-	for i, version := range got.versions {
-		if version.Version != i+1 {
-			t.Fatalf("version[%d] = %d, want %d", i, version.Version, i+1)
+		if len(versions) != 8 {
+			t.Fatalf("ListVersions returned %d versions, want 8", len(versions))
 		}
-		if version.Digest == "" || version.UpdatedAt.IsZero() {
-			t.Fatalf("incomplete metadata for version %d: %#v", version.Version, version)
+		for i, version := range versions {
+			if version.Version != i+1 {
+				t.Fatalf("version[%d] = %d, want %d", i, version.Version, i+1)
+			}
+			if version.Digest == "" || version.UpdatedAt.IsZero() {
+				t.Fatalf("incomplete metadata for version %d: %#v", version.Version, version)
+			}
 		}
-	}
+	})
 }
 
 func TestListVersionsBoundedAtTen(t *testing.T) {
 	ctx := context.Background()
 	fake := newFakeORASRepo()
 	seedVersions(t, ctx, fake, "default", 12)
-	repo := &boundedRepo{
-		orasRepository: fake,
-		prefixes:       []string{stateVersionTagPrefix},
-		delay:          2 * time.Millisecond,
-	}
+	gate := newGatedRepo(fake, stateVersionTagPrefix)
+	c := newTestClient(&orasRepositoryClient{inner: gate})
 
-	versions, err := newTestClient(&orasRepositoryClient{inner: repo}).ListVersions(ctx, "default")
-	if err != nil {
-		t.Fatalf("ListVersions: %v", err)
-	}
-	if len(versions) != 12 {
-		t.Fatalf("ListVersions returned %d versions, want 12", len(versions))
-	}
-	if max := repo.maxConcurrent(); max != 10 {
-		t.Fatalf("max concurrent version reads = %d, want 10", max)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		var versions []StateVersion
+		runBounded(t, gate, func() error {
+			var err error
+			versions, err = c.ListVersions(ctx, "default")
+			return err
+		})
+		if len(versions) != 12 {
+			t.Fatalf("ListVersions returned %d versions, want 12", len(versions))
+		}
+	})
 }
 
 func TestListVersionsFailsClosedUnderParallelism(t *testing.T) {
@@ -328,20 +399,29 @@ func TestListVersionsFailsClosedUnderParallelism(t *testing.T) {
 	}
 }
 
+func TestListVersionsFailsClosedOnMissingContent(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeORASRepo()
+	seedVersions(t, ctx, fake, "default", 4)
+	wc := newWorkspaceClient(newTestClient(&orasRepositoryClient{inner: fake}), "default")
+	tagWithoutBlob(t, ctx, fake, wc.versionTagFor(2))
+
+	if _, err := newTestClient(&orasRepositoryClient{inner: fake}).ListVersions(ctx, "default"); err == nil {
+		t.Fatal("expected ListVersions to fail closed on missing manifest content")
+	}
+}
+
 func TestListVersionsSkipsDeletedVersion(t *testing.T) {
 	ctx := context.Background()
 	fake := newFakeORASRepo()
 	seedVersions(t, ctx, fake, "default", 4)
 	wc := newWorkspaceClient(newTestClient(&orasRepositoryClient{inner: fake}), "default")
-	desc, err := fake.Resolve(ctx, wc.versionTagFor(2))
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := fake.Delete(ctx, desc); err != nil {
-		t.Fatal(err)
+	repo := &missingRefRepo{
+		orasRepository: fake,
+		missing:        map[string]bool{wc.versionTagFor(2): true},
 	}
 
-	versions, err := newTestClient(&orasRepositoryClient{inner: fake}).ListVersions(ctx, "default")
+	versions, err := newTestClient(&orasRepositoryClient{inner: repo}).ListVersions(ctx, "default")
 	if err != nil {
 		t.Fatalf("ListVersions: %v", err)
 	}
@@ -362,29 +442,42 @@ func TestVerifiedVersionsParallelAndOrdered(t *testing.T) {
 	fake := newFakeORASRepo()
 	seedVersions(t, ctx, fake, "default", 8)
 	gate := newGatedRepo(fake, stateVersionTagPrefix)
+	c := newTestClient(&orasRepositoryClient{inner: gate})
+	wc := newWorkspaceClient(c, "default")
+
+	synctest.Test(t, func(t *testing.T) {
+		var versions []int
+		runOrdered(t, gate, versionRefs(c, "default", 8), func() error {
+			var err error
+			versions, err = wc.verifiedVersions(ctx)
+			return err
+		})
+
+		want := []int{1, 2, 3, 4, 5, 6, 7, 8}
+		if !slices.Equal(versions, want) {
+			t.Fatalf("verified versions = %v, want %v", versions, want)
+		}
+	})
+}
+
+func TestVerifiedVersionsBoundedAtTen(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeORASRepo()
+	seedVersions(t, ctx, fake, "default", 12)
+	gate := newGatedRepo(fake, stateVersionTagPrefix)
 	wc := newWorkspaceClient(newTestClient(&orasRepositoryClient{inner: gate}), "default")
 
-	type result struct {
-		versions []int
-		err      error
-	}
-	done := make(chan result, 1)
-	go func() {
-		versions, err := wc.verifiedVersions(ctx)
-		done <- result{versions: versions, err: err}
-	}()
-
-	started := waitGated(t, gate, 8)
-	releaseReverse(gate, started)
-
-	got := <-done
-	if got.err != nil {
-		t.Fatalf("verifiedVersions: %v", got.err)
-	}
-	want := []int{1, 2, 3, 4, 5, 6, 7, 8}
-	if !slices.Equal(got.versions, want) {
-		t.Fatalf("verified versions = %v, want %v", got.versions, want)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		var versions []int
+		runBounded(t, gate, func() error {
+			var err error
+			versions, err = wc.verifiedVersions(ctx)
+			return err
+		})
+		if len(versions) != 12 {
+			t.Fatalf("verified versions = %v, want 12", versions)
+		}
+	})
 }
 
 func TestVerifiedVersionsSkipsDeletedVersion(t *testing.T) {
@@ -392,13 +485,27 @@ func TestVerifiedVersionsSkipsDeletedVersion(t *testing.T) {
 	fake := newFakeORASRepo()
 	seedVersions(t, ctx, fake, "default", 4)
 	wc := newWorkspaceClient(newTestClient(&orasRepositoryClient{inner: fake}), "default")
-	desc, err := fake.Resolve(ctx, wc.versionTagFor(2))
+	repo := &missingRefRepo{
+		orasRepository: fake,
+		missing:        map[string]bool{wc.versionTagFor(2): true},
+	}
+
+	versions, err := newWorkspaceClient(newTestClient(&orasRepositoryClient{inner: repo}), "default").verifiedVersions(ctx)
 	if err != nil {
-		t.Fatal(err)
+		t.Fatalf("verifiedVersions: %v", err)
 	}
-	if err := fake.Delete(ctx, desc); err != nil {
-		t.Fatal(err)
+	want := []int{1, 3, 4}
+	if !slices.Equal(versions, want) {
+		t.Fatalf("verified versions = %v, want %v", versions, want)
 	}
+}
+
+func TestVerifiedVersionsSkipsMissingContent(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeORASRepo()
+	seedVersions(t, ctx, fake, "default", 4)
+	wc := newWorkspaceClient(newTestClient(&orasRepositoryClient{inner: fake}), "default")
+	tagWithoutBlob(t, ctx, fake, wc.versionTagFor(2))
 
 	versions, err := wc.verifiedVersions(ctx)
 	if err != nil {

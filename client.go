@@ -1603,9 +1603,9 @@ func (wc *workspaceClient) currentStateVersion(ctx context.Context) (int, error)
 	return slices.Max(existing), nil
 }
 
-// verifiedVersions is listExistingVersions minus tags whose manifest belongs
-// to another workspace; 404s are skipped. Manifests are read in parallel,
-// bounded at 10; the first failure aborts the listing.
+// verifiedVersions returns the existing version tags whose manifests belong to
+// the workspace. 404s are skipped; a manifest that belongs to another workspace
+// fails the operation. Manifests are read in parallel, bounded at 10.
 func (wc *workspaceClient) verifiedVersions(ctx context.Context) ([]int, error) {
 	versions, err := wc.listExistingVersions(ctx)
 	if err != nil {
@@ -1631,7 +1631,7 @@ func (wc *workspaceClient) verifiedVersions(ctx context.Context) ([]int, error) 
 	if err := group.Wait(); err != nil {
 		return nil, err
 	}
-	verified := make([]int, 0, len(versions))
+	verified := versions[:0]
 	for i, v := range versions {
 		if keep[i] {
 			verified = append(verified, v)
