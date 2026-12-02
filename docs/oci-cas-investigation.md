@@ -25,6 +25,10 @@ test conditional manifest writes. The open
 [ETag and precondition proposal](https://github.com/opencontainers/distribution-spec/issues/250)
 also reflects that this behavior has not been standardized.
 
+The referrers guidance does not forbid conditional requests elsewhere. Last
+writer wins is the engine's baseline in the absence of an enforced precondition,
+not a separate ordering guarantee from the specification.
+
 HTTP itself defines `If-Match` semantics for servers that implement it: the
 origin server must evaluate the condition and not apply the method when it does
 not match. But OCI clients cannot infer that an OCI registry implements this
@@ -49,6 +53,7 @@ makes the registry honor the header. It cannot create a portable CAS guarantee.
 | Registry | Evidence | Conclusion and limit |
 | --- | --- | --- |
 | GHCR | GitHub's container-registry documentation does not promise conditional manifest writes. Read-only requests to a public image returned `ETag` equal to `Docker-Content-Digest`; `If-Match` on GET returned 200 for both matching and false values. | Conditional `PUT` behavior remains **unverified**; no write was attempted. The GET results do not establish PUT behavior. |
+| Zot 2.1.0 | A separate [plain-HTTP probe recorded on 2026-11-11](https://github.com/vmvarela/oras-state/blob/694182ad1cf122e984912df3386b9cc37ed0cfcd/docs/cas-investigation.md#zot-tested) used two distinct manifests. An unconditional `PUT` and a subsequent `GET` returned the digest but no ETag. `PUT` with a matching or a deliberately wrong digest in `If-Match` returned 201 and replaced the tag both times. | Applies only to this setup; TLS and `If-None-Match: *` were not tested in this probe. |
 | Zot 2.1.23 | Source review of [`UpdateManifest`](https://github.com/project-zot/zot/blob/v2.1.23/pkg/api/routes.go#L781) shows no precondition check in the manifest `PUT` handler. In a local test, matching and false `If-Match`, and `If-None-Match: *` on an existing tag, all returned 201 and overwrote the tag. | Observed for this version and single-node local setup. Test commands completed with `set -e`, but per-command exit codes and full logs were not saved; the GET used a malformed `Accept` header, so no conclusion depends on that GET. |
 | Distribution 3.1.1 | Local test: false `If-Match` and `If-None-Match: *` on an existing tag both returned 201 and overwrote it; GET returned `ETag` equal to `Docker-Content-Digest`. | Observed for this local version only. The corrected test block completed with `set -e`, but full logs and per-command exit codes were not saved. An earlier malformed-URL run is excluded. |
 | Harbor 2.14.6 | [`putManifest`](https://github.com/goharbor/harbor/blob/v2.14.6/src/server/registry/manifest.go#L173-L186) proxies writes to its backend. Optional [tag immutability middleware](https://github.com/goharbor/harbor/blob/v2.14.6/src/server/middleware/immutable/pushmf.go#L53-L77) rejects pushes to an already-immutable tag with 412; it does not compare an expected digest. | Immutability is an all-or-nothing policy, not CAS. Harbor was inspected in source only, not run live; the backend may vary by deployment. |
@@ -84,7 +89,7 @@ A future registry-specific opt-in would need to identify the registry
 capability, obtain a validator, and prove it is enforced—for example, a
 deliberately stale precondition must fail without changing the tag. It must not
 be described as portable CAS. No such implementation is justified by the
-current evidence; the issue's outcome is **OCI does not provide stronger
+current evidence; the issue's outcome is **4 — OCI does not provide stronger
 portable semantics, so keep the current contract**.
 
 ## References and limits

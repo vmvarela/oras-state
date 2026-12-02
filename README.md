@@ -1,229 +1,174 @@
 # oras-state
 
-A small Go library for storing state in OCI registries using the ORAS protocol.
+`oras-state` is a Go library for storing Terraform and OpenTofu state in OCI registries via ORAS.
+If you already operate a registry, your state adapter can use it for shared storage instead of provisioning a separate state store.
 
-`oras-state` contains the shared OCI state engine used by:
+Use [gh-tofu](https://github.com/vmvarela/gh-tofu), a GitHub-first OpenTofu distribution, for its built-in `backend "oras"`.
+For Terraform's experimental `StateStore` API, use [terraform-provider-oras](https://github.com/vmvarela/terraform-provider-oras).
+Use this library directly if you're building a Go adapter.
 
-- [vmvarela/terraform-provider-oras](https://github.com/vmvarela/terraform-provider-oras), which adapts it to Terraform's experimental `StateStore` API.
-- [vmvarela/ghoten](https://github.com/vmvarela/ghoten), which adapts it to Ghoten's native `backend "oras"`.
+## Quick start
 
-The library itself is intentionally independent from Terraform Core, OpenTofu Core, Ghoten, and the Terraform Plugin Framework.
+Requires Go 1.26.9 or later. In your Go module, install the library:
 
-## Responsibilities
-
-`oras-state` owns the registry-facing state semantics:
-
-- read and write state as OCI artifacts
-- workspace/state identity and tag layout
-- locking and lock verification
-- bounded state size
-- optional gzip compression
-- optional state-version retention
-- TLS and custom CA handling
-- caller-supplied credential resolution
-- GHCR compatibility behavior
-- fail-closed handling for ambiguous mutable-tag publication
-
-Adapters remain responsible for product-specific configuration, diagnostics, CLI behavior, and credential policy.
-
-## Installation
-
-```bash
+```sh
 go get github.com/vmvarela/oras-state
 ```
 
-The module currently targets Go 1.26.
-
-## Basic API
-
-Create a client for one OCI repository:
+Save this as `main.go`, replace `my-org/infra-state` with your GHCR repository, and run `go run .` with `GHCR_TOKEN` set to a token that can read the package.
+The program checks whether the `staging` workspace has state without changing the registry or printing the state.
 
 ```go
-client, err := orasstate.NewClient(
-    "ghcr.io",
-    "myorg/infra-state",
-    orasstate.Config{
-        CredentialFunc: resolver,
-        Compression:    true,
-        LockTTL:        15 * time.Minute,
-        MaxVersions:    10,
-    },
+package main
+
+import (
+	"context"
+	"fmt"
+	"log"
+	"os"
+
+	orasstate "github.com/vmvarela/oras-state"
 )
-if err != nil {
-    return err
+
+func main() {
+	if err := readStaging(); err != nil {
+		log.Fatal(err)
+	}
+}
+
+func readStaging() error {
+	client, err := orasstate.NewClient("ghcr.io", "my-org/infra-state", orasstate.Config{Token: os.Getenv("GHCR_TOKEN")})
+	if err != nil {
+		return err
+	}
+	defer client.Close()
+
+	state, err := client.Get(context.Background(), "staging")
+	if err != nil {
+		return err
+	}
+	fmt.Printf("staging has state: %t\n", state != nil)
+	return nil
 }
 ```
 
-State operations are keyed by a caller-defined state ID:
+## Reading and writing state
+
+In the default hashed layout, `Get` returns `nil` state only when both the current-state tag and the workspace marker are absent.
+A marker without current state is an error, not an empty workspace.
+A tag that resolves but has missing manifest or layer content is also an error, including in the legacy layout.
+`Get` uses the manifest it checked up front, so it can return that revision even if the tag moves before it reads the blob.
+
+`Put` does not take a lock for you. For a read–modify–write, acquire the lock before reading and check ownership just before publishing.
+Save this helper as `update.go` alongside `main.go` and call it from your adapter with a unique operation ID and a function that computes the next state. It keeps any `Unlock` error even when the update fails.
 
 ```go
-data, err := client.Get(ctx, "default")
-if err != nil {
-    return err
-}
+package main
 
-if err := client.Put(ctx, "default", newState); err != nil {
-    return err
-}
+import (
+	"context"
+	"errors"
 
-lockID, err := client.Lock(ctx, "default", orasstate.LockInfo{
-    ID:        "operation-id",
-    Operation: "apply",
-})
-if err != nil {
-    return err
-}
+	orasstate "github.com/vmvarela/oras-state"
+)
 
-if err := client.VerifyLock(ctx, "default", lockID); err != nil {
-    return err
+func updateState(ctx context.Context, client *orasstate.Client, workspace, operationID string, update func([]byte) ([]byte, error)) (err error) {
+	lockID, err := client.Lock(ctx, workspace, orasstate.LockInfo{ID: operationID, Operation: "apply"})
+	if err != nil {
+		return err
+	}
+	defer func() {
+		err = errors.Join(err, client.Unlock(context.WithoutCancel(ctx), workspace, lockID))
+	}()
+	state, err := client.Get(ctx, workspace)
+	if err != nil {
+		return err
+	}
+	next, err := update(state)
+	if err != nil {
+		return err
+	}
+	if err := client.VerifyLock(ctx, workspace, lockID); err != nil {
+		return err
+	}
+	return client.Put(ctx, workspace, next)
 }
-
-defer client.Unlock(ctx, "default", lockID)
 ```
 
-Callers may also provide their own HTTP client or use `BuildHTTPClient` for TLS verification, custom CAs, or explicit skip-verification behavior.
+### Locking and ambiguous writes
 
-`LockTTL` sets a fixed lease duration written at lock acquisition time: leases are **not** renewed automatically while an operation runs. Set `LockTTL` longer than the longest expected run so `VerifyLock` does not expire mid-apply (or leave `LockTTL` at `0` so locks never expire automatically). Both `Lock` and `Unlock` require a non-empty lock ID.
+`Lock` and `Unlock` require a non-empty ID. `LockTTL` sets a fixed lease; it does not renew, and `0` means no automatic expiry.
+Set a positive TTL longer than your longest expected run: `VerifyLock` checks the stored expiry.
+If a registry cannot delete the lock manifest, `Unlock` retags to an unlocked marker.
+When verification still sees the previous lock digest, it retries only the read (at most three reads total), never the retag; this does not apply to expired-lock takeover.
 
-In the default hashed layout, `Get` returns `nil` when both the current-state tag and its workspace marker are absent. If the current-state tag is absent but a valid marker exists, it returns an error instead of reporting the state as absent. This detects missing state for workspaces that have been marked; it does not cover older workspaces until their next successful `Put`. If a tag resolves but its manifest or layer content is missing, `Get` also returns an error. `WorkspaceLayoutLegacy` keeps its historical behavior.
+Locks are cooperative: `VerifyLock` cannot fence a rival writer or make a later `Put` atomic.
+OCI tags are last-writer-wins, not [compare-and-swap](docs/oci-cas-investigation.md).
+Versioned `Put` reads the current version after checking the workspace marker (hashed layout) and preparing the payload; this narrows the window but does not close it.
+Generation-aware lock metadata and bounded read-back checks help detect ambiguous writes, but you still need to coordinate writers.
+
+- `ErrMutableTagMoved`: stop and inspect the state; don't blindly retry the publication.
+- `PartialPublicationError`: a later step, such as publishing the history tag, failed after the main state tag was published. Do not treat it as a rollback or assume that revision is still current.
+
+## Workspaces and explicit deletion
+
+- **Layout:** New repositories should use the default layout, which hashes names with full SHA-256 so logical names don't need to be valid tags. Use `WorkspaceLayoutLegacy` only for existing repositories that require it. Do not mix layouts in one repository.
+- **Recovery marker:** The first hashed `Put` writes a `wsmeta-` marker before state. A marker write failure aborts publication; a later initialization failure leaves the marker, and `Get`, `Put`, and `Lock` refuse to treat marker-only state as new. The marker is not a transaction or fence and cannot detect state lost before the workspace was marked. Locking, unlocking, and history reads do not create or require it.
+- **Listing:** In the hashed layout, `List` reads only the manifests for `state-` and `wsmeta-` tags to find names. It checks the naming of history, lock, and unlock tags without reading their content; operations using those manifests still validate them.
+- **Existence:** `WorkspaceExists` probes one workspace's own tags and does not validate the layout of the whole repository. A negative legacy probe for `default` falls back to `List` to check for the implicit default of an empty repository. Legacy `List` checks at most 16 version-shaped candidates per base; it can omit a literal name that `WorkspaceExists` finds.
+- **Deletion:** Recover missing state if you can; use `Delete` only to deliberately remove current state and reset the marker. Use `DeleteWorkspace` to remove locks, unlocked markers, and history as well. In the hashed layout both validate and pin the marker first and delete it last so an earlier failure leaves evidence for recovery.
 
 ## Read-only state history
 
-A positive `MaxVersions` enables and publishes state-version history — including on ghcr.io, where pruning is skipped — so consumers can inspect retained history without knowing the OCI tag layout:
+`ListVersions` returns versions in ascending numeric order, with their verified manifest digests.
+`GetVersion` returns uncompressed state bytes with the same ownership, media-type, compression, and size checks as `Get`.
+Missing versions wrap `ErrStateVersionNotFound`; incomplete history is a different error, and history reads never fall back to current state.
+The history API reads logical versions, not OCI tags; it does not restore, delete individual versions, or collect garbage.
 
-```go
-versions, err := client.ListVersions(ctx, "default")
-if err != nil {
-    return err
-}
+- `MaxVersions <= 0` stops new history publication; existing history can remain readable.
+- A positive value publishes history and sets a best-effort retention target. Ambiguous, legacy, or unmarked entries can remain.
+- **GHCR publishes history but never prunes it automatically.** `MaxVersions` does not bound history there; see the [retention investigation](docs/ghcr-retention-investigation.md).
 
-for _, version := range versions {
-    fmt.Printf("%d %s %s\n", version.Version, version.UpdatedAt, version.Digest)
-}
-
-if len(versions) > 0 {
-    previous, err := client.GetVersion(ctx, "default", versions[0].Version)
-    if err != nil && !errors.Is(err, orasstate.ErrStateVersionNotFound) {
-        return err
-    }
-    if previous != nil {
-        fmt.Printf("previous version: %d bytes\n", len(previous))
-    }
-}
-```
-
-`ListVersions` returns versions in ascending numeric order. `GetVersion` returns the logical uncompressed state bytes and enforces the same workspace ownership, media-type, compression, and `MaxStateSize` checks as `Get`. A missing version returns an error wrapping `ErrStateVersionNotFound` — history never falls back to current state. If `GetVersion` resolves a version tag but its manifest or layer content is missing, it returns a distinct error (not `ErrStateVersionNotFound`): incomplete history is never reported as absent.
-
-`MaxVersions <= 0` stops publishing new version history (already-published history can remain readable); a positive value publishes history and targets that many retained versions. On registries other than ghcr.io, pruning is best-effort: unmarked, unknown, or ambiguous legacy entries may be preserved. On ghcr.io, history is still published and readable, but automatic pruning is skipped — `MaxVersions` does **not** bound history there, and it may grow without limit.
-
-See the [GHCR retention investigation](docs/ghcr-retention-investigation.md) for deletion semantics, required permissions, and the evidence needed before enabling automatic pruning.
-
-Before relying on the new retention behavior, stop old writers and wait for their asynchronous retention workers to finish: a new instance does not fence or protect against old processes still reading, writing, or pruning.
-
-The API deliberately exposes logical versions and verified manifest digests, not OCI tag names. It is read-only: restore, per-version deletion, and garbage collection are outside this contract.
+Retention runs in the background where supported. Stop issuing writes and call `Close()` before exit to wait for in-flight work.
+`WaitForRetention()` also waits but is deprecated; use `Close()` for lifecycle management.
+When upgrading, stop old writers and drain their retention workers before relying on the new writers' behavior.
 
 ## Copying state to another repository
 
-`PlanCopy` and `CopyTo` migrate a repository to another one. The copy works on OCI graphs, so state bytes are never decoded or rewritten:
+Drain writers on both repositories, then use `PlanCopy` to pin an immutable snapshot of the source tags and digests.
+`CopyTo` copies those OCI graphs without decoding state, verifies destination tags and graphs, and rechecks both tag inventories.
+Repoint consumers only after verification; retire the source separately. The caller's context bounds the copy if it has a deadline.
 
-```go
-plan, err := source.PlanCopy(ctx)
-if err != nil {
-    return err
-}
-
-report, err := source.CopyTo(ctx, destination, plan)
-if err != nil {
-    return err
-}
-fmt.Printf("copied %d, already present %d, verified %d\n",
-    len(report.Copied), len(report.Existing), len(report.Verified))
-```
-
-`PlanCopy` pins every source tag and its current digest into an immutable `CopyPlan` (inspectable via `plan.Source()`, `plan.Artifacts()`, and `plan.Skipped()`), so `CopyTo` copies exactly that snapshot. `CopyTo` copies each tagged graph, re-resolves every destination tag, walks its graph again, and re-checks both tag inventories before reporting success.
-
-What the copy does and does not do:
-
-- It copies tagged OCI graphs only. Untagged package versions and referrers are not discovered or copied.
-- It skips validated `locked-*` and `unlocked-*` markers: locks are process state, not state content. A live lock refuses the plan and the copy.
-- It refuses a destination that contains a tag outside the plan, or a planned tag pointing at a different digest.
-- It never deletes from the source. It refuses to overwrite a destination tag it detects, but that check is best-effort, not compare-and-swap.
-- It is not compare-and-swap. Stop all writers while planning and copying; a write can still race the final inventory.
-- It is resumable: a re-run skips tags that already point at the planned digest with a complete graph, and copies the rest.
-
-The usual migration is: drain writers, copy and verify, repoint consumers at the new package, then retire the source package separately. Nothing is published to the source, and no OCI tag is deleted. The whole copy runs under the caller's context; pass a deadline if you want one.
+- Copy skips validated lock and unlock markers and refuses live locks. It does not discover untagged versions or referrers, and it never deletes from or publishes to the source.
+- The destination must be empty or contain only matching tags from the plan. A retry skips matching, complete graphs and copies the rest.
+- The overwrite check is best-effort, not CAS. A concurrent write can race even the final inventory.
 
 ## Purging unused GHCR package versions
 
-On `ghcr.io`, `MaxVersions` cannot delete anything (the registry rejects manifest `DELETE`), so every `Put`, `Lock` and `Unlock` leaves the previous version behind with no tags. `Purge` removes that garbage in place, without copying the repository:
+Use `Purge` only on `ghcr.io`. Start with the default dry run (`Apply: false`), review the candidates, then stop writers before applying. Deletion needs package admin and a token with deletion access (`delete:packages` for a classic PAT); a state-write token alone isn't enough.
 
-```go
-report, err := client.Purge(ctx, orasstate.PurgeOptions{Apply: false})
-if err != nil {
-    return err
-}
-for _, c := range report.Candidates {
-    fmt.Println(c.Reason, c.VersionID, c.Digest, c.Tags)
-}
-```
+- Candidates are untagged versions past `GracePeriod` (10 minutes by default; negative disables the window), or versions whose every tag is excess history. `KeepPerWorkspace: 0` inherits `MaxVersions`; a non-positive effective value leaves tagged history alone.
+- Purge keeps the last tagged version and rejects published locks, even stale ones. It rechecks current tag references before deleting and skips any digest with a live tag outside the candidate's tag set. This still does not fence writers.
+- After deleting, it verifies the surviving `state-*`, `wsmeta-*`, and `stver-*` manifests. Without a caller deadline, the default budgets are 10 minutes for scanning/deleting and another 10 for verification (`VerifyTimeout`). A caller deadline can bound both.
+- A `PurgeVerificationError` leaves confirmed deletions in `report.Deleted`. `Incomplete` means a timeout or cancellation interrupted verification, not that a manifest was found unreadable.
 
-Dry run is the default: with `Apply: false` it only reports. It selects two kinds of candidate:
+## Configuration and registry differences
 
-- versions with no tags at all, older than `GracePeriod` (default 10 minutes), and
-- history versions beyond `KeepPerWorkspace` (default `Config.MaxVersions`) per workspace.
+- `MaxStateSize <= 0` uses the 256 MiB read/write limit. `Compression` enables gzip; clients read logical, uncompressed state.
+- Credentials resolve in this order: `CredentialFunc`, `Token`, `Username`/`Password`, `ORAS_TOKEN`, then `GHCR_TOKEN` and `GITHUB_TOKEN` on `ghcr.io` only. If none are available, access is anonymous.
+- `PlainHTTP` selects HTTP; it is not the same as `TLSSkipVerify`, which disables HTTPS certificate verification. Prefer `CAFile` for a private CA. Use `BuildHTTPClient` for TLS options when building your own `HTTPClient`; a supplied client takes precedence over the TLS fields in `Config`.
 
-What it does and does not do:
-
-- It refuses to run on anything but `ghcr.io`, and needs a token with `delete:packages` plus admin on the package. A normal `plan`/`apply` token is not enough, which is why this is an explicit operation and never automatic.
-- It always keeps at least one tagged version: GHCR refuses to delete the last one, so a package cannot be emptied this way.
-- It refuses while any `locked-*` tag holds a live lock. That check is cooperative, like every other lock in this library: it detects a writer, it cannot fence one. Drain writers before applying.
-- It re-reads the live tag set immediately before deleting, skips any candidate whose digest is still referenced, and verifies every surviving `state-*`, `wsmeta-*` and `stver-*` manifest afterwards.
-
-Verification gets a fresh 10-minute budget after deletion. Without a caller deadline, an applied purge can take up to 20 minutes by default: 10 for scanning and deleting, 10 for verification. Set `PurgeOptions.VerifyTimeout` for larger packages, or pass a context deadline to cap the whole operation. If verification fails, `Purge` returns a `*PurgeVerificationError` and keeps confirmed deletions in `report.Deleted`. `Incomplete` means a timeout or cancellation interrupted the checks; it does not mean a manifest is unreadable.
-
-## Concurrency model
-
-OCI mutable tags are last-writer-wins and do not provide compare-and-swap semantics.
-See the [conditional-write investigation](docs/oci-cas-investigation.md) for the OCI, ORAS, and registry evidence behind this limit.
-
-`oras-state` therefore does **not** claim strict distributed CAS locking. It uses generation-aware lock metadata, ownership verification, bounded observation after ambiguous writes, and fail-closed behavior where blindly retrying a mutable tag could overwrite another writer.
-
-`Get` uses the state manifest it validated during preflight, so it can return that state even if the tag moves before the blob is read. Versioned `Put` still reads the current version after checking the workspace marker (in the hashed layout) and preparing the payload. This keeps version selection closer to publication without making it atomic. Callers must still coordinate concurrent writers.
-
-In particular, `ErrMutableTagMoved` means a mutable tag moved or became ambiguous and the caller should stop rather than retry the publication blindly.
-
-When a registry cannot delete the lock manifest, `Unlock` retags to an unlocked marker. If verification still sees the previous lock digest confirmed just before the retag, `Unlock` retries only the read (up to three reads total, within the caller's context). An unexpected digest or failure to observe the marker within that limit returns an error without another retag. This does not apply when taking over an expired lock.
-
-A `PartialPublicationError` means the main state tag was published at the time of the write, but a later publication step, such as the history tag, failed. Callers must not treat that as a wholly failed state write, and must not assume the state tag remains current when the error is observed: a concurrent writer may already have superseded it.
-
-## Workspace layout
-
-The default layout hashes every logical state/workspace name using full SHA-256 before constructing OCI tags. This avoids collisions and keeps arbitrary logical names independent from registry tag syntax.
-
-On the default layout, the first `Put` publishes a small, internal `wsmeta-` workspace marker before publishing state. If marker publication fails, `Put` fails without publishing state. If initialization then fails, the marker remains; `Get` fails closed and `Put`/`Lock` refuse to treat the workspace as new. Recover the state or explicitly reset the workspace with `Delete`/`DeleteWorkspace`. The marker is prospective recovery evidence, not a transaction or lock: it does not fence concurrent writers, and it cannot identify an older workspace whose state disappeared before that workspace was marked. `Lock`, `Unlock`, and history reads do not create or require the marker.
-
-`List` derives workspace names by reading only the `state-` and `wsmeta-` tags. History (`stver-`), lock, and unlock tags are checked for valid naming but their manifests are not read, so one corrupt lock or history manifest does not fail a listing; the operations that use those tags (locking, `ListVersions`, `GetVersion`) still fail closed on their own reads.
-
-`WorkspaceExists` answers for one workspace without enumerating tags: it probes only that workspace's own state and marker (or legacy state) tag, with the same identity rules `List` applies, so a known or unknown lookup never lists the repository. Two exceptions keep it consistent with `List`: a negative legacy lookup of `default` falls back to the listing, because only the listing can prove that no workspace holds state; and repository-wide layout validation stays with `List` and the state operations, which still reject a mixed-layout repository this probe never inventories. One known discrepancy remains: the legacy listing validates at most 16 version-shaped tags per base and omits the middle candidates beyond that bound, so `List` can drop an exact literal workspace (say `state-foo-v9` among more than 16 candidates) while `WorkspaceExists` still answers `true` for it — that bound is a listing read limit, not an ownership rule, and reproducing it here would require the enumeration the API exists to avoid.
-
-`WorkspaceLayoutLegacy` exists only for compatibility with repositories created by the historical layout. New consumers should use the default hashed layout.
-
-Do not mix old and new layouts in the same repository.
+See the [Go API reference](https://pkg.go.dev/github.com/vmvarela/oras-state) for signatures, remaining settings, and types. The [registry matrix](docs/compatibility.md) explains GHCR's explicit-delete fallback and how to run each integration suite.
 
 ## Development
 
-```bash
-go test ./...
-go test -race ./...
+Run the unit tests before changing shared state behavior:
+
+```sh
+go test -race -count=1 -timeout 10m ./...
 ```
 
-CI automatically exercises Zot integration behavior. GHCR integration is opt-in and requires manually enabling `run_ghcr` in the Test workflow. See [docs/compatibility.md](docs/compatibility.md) for the tested registry matrix, per-registry differences, and how to run each integration suite.
-
-## Design rule
-
-This repository should stay product-neutral.
-
-If a change is specific to Terraform's plugin framework, it belongs in `terraform-provider-oras`. If it is specific to OpenTofu/Ghoten backend integration, it belongs in Ghoten. Shared OCI state semantics belong here.
+This library is independent of Terraform Core, OpenTofu Core, and the Terraform Plugin Framework. Shared OCI state behavior belongs here; Terraform plugin integration belongs in `terraform-provider-oras`, and OpenTofu `oras` backend integration belongs in `gh-tofu`.
 
 ## License
 
