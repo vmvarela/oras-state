@@ -4,7 +4,7 @@
 // the helper directly through the fakeORASRepo seam with a hooking wrapper —
 // deterministic counts/signals only, no sleeps to create races (the only
 // waits are the helper's own bounded observation backoff, tolerated like
-// lockStabilityDelay).
+// defaultLockStabilityDelay).
 package orasstate
 
 import (

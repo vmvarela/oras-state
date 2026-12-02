@@ -99,6 +99,7 @@ func updateState(ctx context.Context, client *orasstate.Client, workspace, opera
 
 `Lock` and `Unlock` require a non-empty ID. `LockTTL` sets a fixed lease; it does not renew, and `0` means no automatic expiry.
 Set a positive TTL longer than your longest expected run: `VerifyLock` checks the stored expiry.
+`LockStabilityDelay` controls the wait between the two lock-tag reads in `Lock` (default 100 ms); lower it only if lock latency matters more than the race-detection window. Values `<= 0` use the default.
 If a registry cannot delete the lock manifest, `Unlock` retags to an unlocked marker.
 If verification sees the previous lock digest, `Unlock` retries only the read (at most three reads total), and only if it confirmed that digest immediately before the retag.
 An unexpected digest fails verification without another retag. Expired-lock takeover does not use this stale-read retry.

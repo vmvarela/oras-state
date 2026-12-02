@@ -190,6 +190,9 @@ func newZotClient(t *testing.T, addr, repoPath string, cfg Config) *Client {
 	if cfg.LockTTL != 0 {
 		base.LockTTL = cfg.LockTTL
 	}
+	if cfg.LockStabilityDelay != 0 {
+		base.LockStabilityDelay = cfg.LockStabilityDelay
+	}
 	if cfg.MaxVersions != 0 {
 		base.MaxVersions = cfg.MaxVersions
 	}
