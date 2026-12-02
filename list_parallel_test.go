@@ -261,6 +261,8 @@ func TestListWorkspacesFromTagsParallelAndOrdered(t *testing.T) {
 	c := newTestClient(&orasRepositoryClient{inner: gate})
 
 	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 		var names []string
 		runOrdered(t, gate, workspaceRefs(c, 4), func() error {
 			var err error
@@ -282,6 +284,8 @@ func TestListWorkspacesFromTagsBoundedAtTen(t *testing.T) {
 	gate := newGatedRepo(fake, stateTagPrefix, markerTagPrefix)
 
 	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 		var names []string
 		runBounded(t, gate, func() error {
 			var err error
@@ -346,6 +350,8 @@ func TestListVersionsParallelAndOrdered(t *testing.T) {
 	c := newTestClient(&orasRepositoryClient{inner: gate})
 
 	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 		var versions []StateVersion
 		runOrdered(t, gate, versionRefs(c, "default", 8), func() error {
 			var err error
@@ -375,6 +381,8 @@ func TestListVersionsBoundedAtTen(t *testing.T) {
 	c := newTestClient(&orasRepositoryClient{inner: gate})
 
 	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 		var versions []StateVersion
 		runBounded(t, gate, func() error {
 			var err error
@@ -446,6 +454,8 @@ func TestVerifiedVersionsParallelAndOrdered(t *testing.T) {
 	wc := newWorkspaceClient(c, "default")
 
 	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 		var versions []int
 		runOrdered(t, gate, versionRefs(c, "default", 8), func() error {
 			var err error
@@ -468,6 +478,8 @@ func TestVerifiedVersionsBoundedAtTen(t *testing.T) {
 	wc := newWorkspaceClient(newTestClient(&orasRepositoryClient{inner: gate}), "default")
 
 	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
 		var versions []int
 		runBounded(t, gate, func() error {
 			var err error
