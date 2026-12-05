@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
 // defaultPurgeGracePeriod is how long an untagged version is left alone. It
@@ -27,8 +30,8 @@ type PurgeOptions struct {
 	// defaultPurgeGracePeriod; negative disables the window.
 	GracePeriod time.Duration
 	// KeepPerWorkspace is how many history versions to keep per workspace.
-	// Zero falls back to Config.MaxVersions; when that is also zero no
-	// history is purged.
+	// Non-positive falls back to Config.MaxVersions; when that is also
+	// non-positive no history is purged.
 	KeepPerWorkspace int
 	// VerifyTimeout bounds verification after the deletion phase. A
 	// non-positive value uses 10 minutes. The caller's deadline still applies.
@@ -54,7 +57,8 @@ type PurgeReport struct {
 // PurgeVerificationError reports a failure after Purge finished the deletion
 // phase. The returned PurgeReport still records confirmed deletions.
 type PurgeVerificationError struct {
-	// Tag is the tag being verified, or empty if listing the surviving tags failed.
+	// Tag is the tag being verified, or empty if verification failed before
+	// any tag was checked (for example a canceled context).
 	Tag string
 	// Incomplete means a timeout or cancellation interrupted verification.
 	Incomplete bool
@@ -65,11 +69,11 @@ type PurgeVerificationError struct {
 func (e *PurgeVerificationError) Error() string {
 	switch {
 	case e.Incomplete && e.Tag == "":
-		return fmt.Sprintf("purge verification incomplete while listing surviving tags: %v", e.Err)
+		return fmt.Sprintf("purge verification incomplete before checking tags: %v", e.Err)
 	case e.Incomplete:
 		return fmt.Sprintf("purge verification incomplete while checking tag %q: %v", e.Tag, e.Err)
 	case e.Tag == "":
-		return fmt.Sprintf("list surviving tags after purge: %v", e.Err)
+		return fmt.Sprintf("purge verification before checking tags: %v", e.Err)
 	default:
 		return fmt.Sprintf("tag %q is unreadable after purge: %v", e.Tag, e.Err)
 	}
@@ -83,8 +87,12 @@ func (e *PurgeVerificationError) Unwrap() error { return e.Err }
 // and Put enforces MaxVersions. GHCR cannot delete manifests through the OCI
 // API and never prunes history, so unused versions accumulate.
 //
-// Purge never removes the last tagged version of the package: GHCR rejects
-// that, and a package without tagged versions cannot be recovered in place.
+// Purge captures one tag inventory after the lock check and uses it for both
+// candidate selection and post-deletion verification, so a dry run reports
+// exactly what an apply would delete. It never removes a version whose digest
+// a tag outside the selection still references, and it never removes the last
+// tagged version of the package: GHCR rejects that, and a package without
+// tagged versions cannot be recovered in place.
 //
 // When applying, post-deletion verification has its own VerifyTimeout budget.
 // The caller's context bounds both phases. If verification fails, Purge returns
@@ -118,6 +126,14 @@ func (c *Client) Purge(callerCtx context.Context, opts PurgeOptions) (PurgeRepor
 		return report, err
 	}
 
+	// T₀ is the single inventory: candidate selection and post-deletion
+	// verification both read it, so dry run and apply cannot diverge, and
+	// verification never re-lists a tag the deletions may have removed.
+	inventory, err := c.inventoryCopyTags(ctx, false)
+	if err != nil {
+		return report, err
+	}
+
 	client := c.repoClient.httpClient
 	if client == nil {
 		client = &http.Client{}
@@ -132,56 +148,22 @@ func (c *Client) Purge(callerCtx context.Context, opts PurgeOptions) (PurgeRepor
 		grace = defaultPurgeGracePeriod
 	}
 	keep := opts.KeepPerWorkspace
-	if keep == 0 {
+	if keep <= 0 {
 		keep = c.config.MaxVersions
 	}
 
-	candidates := purgeCandidates(versions, keep, grace, time.Now())
-	tagged := 0
-	for _, v := range versions {
-		if len(v.Metadata.Container.Tags) > 0 {
-			tagged++
-		}
-	}
-	candidates, kept := protectLastTagged(candidates, tagged)
+	candidates, skipped, keptTagged := purgeCandidates(versions, inventory, keep, grace, time.Now())
 	report.Candidates = candidates
-	report.KeptTagged = kept
-	report.Skipped = []string{}
+	report.Skipped = skipped
+	if report.Skipped == nil {
+		report.Skipped = []string{}
+	}
+	report.KeptTagged = keptTagged
 	if !opts.Apply {
 		return report, nil
 	}
 
-	// One fresh tag listing right before deleting: a tag that moved since the
-	// version listing means the digest is in use again.
-	tags, err := listRepoTags(ctx, c.repoClient.inner)
-	if err != nil {
-		return report, err
-	}
-	live := make(map[string][]string, len(tags))
-	for _, tag := range tags {
-		desc, err := resolveCopyTag(ctx, c.repoClient.inner, tag)
-		if err != nil {
-			if isNotFound(err) {
-				continue
-			}
-			return report, err
-		}
-		digest := desc.Digest.String()
-		live[digest] = append(live[digest], tag)
-	}
-
-	for _, cand := range candidates {
-		foreignReference := false
-		for _, tag := range live[cand.Digest] {
-			if !slices.Contains(cand.Tags, tag) {
-				foreignReference = true
-				break
-			}
-		}
-		if foreignReference {
-			report.Skipped = append(report.Skipped, fmt.Sprintf("%s: digest is referenced by a live tag", cand.Digest))
-			continue
-		}
+	for _, cand := range report.Candidates {
 		deleteURL := endpoint + "/versions/" + strconv.FormatInt(cand.VersionID, 10)
 		if err := deleteGitHubPackageVersionWithRetry(ctx, client, deleteURL, token); err != nil {
 			if isHTTPStatus(err, http.StatusBadRequest) {
@@ -198,7 +180,7 @@ func (c *Client) Purge(callerCtx context.Context, opts PurgeOptions) (PurgeRepor
 	}
 	verifyCtx, cancelVerify := context.WithTimeout(callerCtx, verifyTimeout)
 	defer cancelVerify()
-	if err := c.verifySurvivingManifests(verifyCtx); err != nil {
+	if err := c.verifySurvivingManifests(verifyCtx, inventory, report.Deleted); err != nil {
 		return report, err
 	}
 	return report, nil
@@ -239,31 +221,41 @@ func (c *Client) rejectLiveLocks(ctx context.Context) error {
 	return nil
 }
 
-// purgeCandidates selects untagged versions past the grace period plus history
-// versions beyond keep. A version is only selected when every one of its tags
-// is part of the excess.
-func purgeCandidates(versions []githubPackageVersion, keep int, grace time.Duration, now time.Time) []PurgeCandidate {
-	old := func(v githubPackageVersion) bool {
-		return grace < 0 || v.UpdatedAt.IsZero() || now.Sub(v.UpdatedAt) > grace
+// purgeCandidates selects the versions Purge may delete from the GHCR version
+// list plus the tag inventory T₀. The result does not depend on Apply, so a
+// dry run reports exactly what an apply would delete.
+//
+// A metadata-tagged version is eligible only when both views agree: every
+// metadata tag is live on its digest in T₀, and every live tag on that digest
+// is excess history. Disagreement is reported as a skip, never treated as
+// untagged. An untagged version needs no tag in T₀ resolving to its digest and
+// must be past the grace window. keep <= 0 disables history selection while
+// untagged versions stay eligible. Whatever the selection, the package keeps
+// at least one metadata-tagged version: GHCR rejects deleting the last one.
+func purgeCandidates(versions []githubPackageVersion, inventory map[string]ocispec.Descriptor, keep int, grace time.Duration, now time.Time) ([]PurgeCandidate, []string, int) {
+	// liveTags maps each manifest digest to every T₀ tag pointing at it.
+	liveTags := make(map[string][]string, len(inventory))
+	for tag, desc := range inventory {
+		d := desc.Digest.String()
+		liveTags[d] = append(liveTags[d], tag)
 	}
 
-	var excess map[string]bool // tag -> true when it is beyond keep
+	// Excess history comes from the live stver tags in T₀, never from GHCR
+	// metadata: metadata can be stale while the registry view is what deletion
+	// must respect.
+	excess := map[string]bool{}
 	if keep > 0 {
 		byBase := map[string][]int{}
-		for _, v := range versions {
-			for _, tag := range v.Metadata.Container.Tags {
-				base, number, ok := splitStateVersionTag(tag)
-				if !ok {
-					continue
-				}
-				byBase[base] = append(byBase[base], number)
+		for tag := range inventory {
+			base, number, ok := splitStateVersionTag(tag)
+			if !ok {
+				continue
 			}
+			byBase[base] = append(byBase[base], number)
 		}
-		excess = map[string]bool{}
 		for base, numbers := range byBase {
 			slices.Sort(numbers)
-			// GHCR metadata repeats tags after a retag, so count unique version
-			// numbers: a duplicate must not push an extra version past keep.
+			// T₀ holds each tag once; compact keeps the cut stable anyway.
 			numbers = slices.Compact(numbers)
 			for _, n := range numbers[:max(0, len(numbers)-keep)] {
 				excess[base+stateVersionTagSeparator+strconv.Itoa(n)] = true
@@ -271,93 +263,111 @@ func purgeCandidates(versions []githubPackageVersion, keep int, grace time.Durat
 		}
 	}
 
+	// A zero UpdatedAt carries no usable age; treat it as past the window so
+	// rows without a timestamp stay eligible.
+	old := func(v githubPackageVersion) bool {
+		return grace < 0 || v.UpdatedAt.IsZero() || now.Sub(v.UpdatedAt) > grace
+	}
+
 	var candidates []PurgeCandidate
+	var skipped []string
+	taggedTotal, taggedCandidates := 0, 0
 	for _, v := range versions {
+		digest := v.Name
 		tags := v.Metadata.Container.Tags
-		if len(tags) == 0 {
-			if !old(v) {
+
+		if len(tags) > 0 {
+			taggedTotal++
+			// The metadata and registry views must agree before anything else:
+			// every metadata tag has to be live on this exact digest.
+			var disagree string
+			for _, tag := range tags {
+				desc, ok := inventory[tag]
+				switch {
+				case !ok:
+					disagree = fmt.Sprintf("%s: registry tags disagree: metadata has %s but the tag no longer exists", digest, tag)
+				case desc.Digest.String() != digest:
+					disagree = fmt.Sprintf("%s: registry tags disagree: metadata has %s but tag now points at %s", digest, tag, desc.Digest)
+				}
+				if disagree != "" {
+					break
+				}
+			}
+			if disagree != "" {
+				skipped = append(skipped, disagree)
 				continue
 			}
+			if keep <= 0 {
+				continue // history purge is disabled
+			}
+			allExcess := true
+			for _, tag := range tags {
+				if !excess[tag] {
+					allExcess = false
+					break
+				}
+			}
+			if !allExcess {
+				continue // retained history needs no skip reason
+			}
+			// The metadata tags are excess, but another live tag on the same
+			// digest outside the excess set still protects the version.
+			var foreign string
+			for _, tag := range liveTags[digest] {
+				if !excess[tag] {
+					foreign = tag
+					break
+				}
+			}
+			if foreign != "" {
+				skipped = append(skipped, fmt.Sprintf("%s: digest is referenced by a live tag %q outside the excess set", digest, foreign))
+				continue
+			}
+			kept := slices.Clone(tags)
+			slices.Sort(kept)
 			candidates = append(candidates, PurgeCandidate{
 				VersionID: v.ID,
-				Digest:    v.Name,
-				Reason:    "untagged version",
+				Digest:    digest,
+				Tags:      kept,
+				Reason:    fmt.Sprintf("history beyond %d versions", keep),
 			})
+			taggedCandidates++
 			continue
 		}
-		if excess == nil {
+
+		// Untagged in metadata: only garbage when no tag in T₀ resolves to
+		// this digest either, and the grace window has passed.
+		if len(liveTags[digest]) > 0 || !old(v) {
 			continue
 		}
-		all := true
-		for _, tag := range tags {
-			if !excess[tag] {
-				all = false
+		candidates = append(candidates, PurgeCandidate{
+			VersionID: v.ID,
+			Digest:    digest,
+			Reason:    "untagged version",
+		})
+	}
+
+	// The package must keep at least one metadata-tagged version: GHCR
+	// rejects the deletion that would remove the last one.
+	if taggedTotal > 0 && taggedCandidates == taggedTotal {
+		for i := len(candidates) - 1; i >= 0; i-- {
+			if len(candidates[i].Tags) > 0 {
+				kept := candidates[i]
+				candidates = slices.Delete(candidates, i, i+1)
+				taggedCandidates--
+				skipped = append(skipped, fmt.Sprintf("%s: kept as the last tagged version of the package", kept.Digest))
 				break
 			}
 		}
-		if !all {
-			continue
-		}
-		kept := slices.Clone(tags)
-		slices.Sort(kept)
-		candidates = append(candidates, PurgeCandidate{
-			VersionID: v.ID,
-			Digest:    v.Name,
-			Tags:      kept,
-			Reason:    fmt.Sprintf("history beyond %d versions", keep),
-		})
 	}
-	return candidates
-}
-
-// protectLastTagged drops tagged candidates until at least one tagged version
-// survives, preferring to keep a version that holds a state tag.
-func protectLastTagged(candidates []PurgeCandidate, tagged int) ([]PurgeCandidate, int) {
-	var taggedCands []int
-	for i, cand := range candidates {
-		if len(cand.Tags) > 0 {
-			taggedCands = append(taggedCands, i)
-		}
-	}
-	removable := tagged - 1
-	if removable < 0 {
-		removable = 0
-	}
-	if len(taggedCands) <= removable {
-		return candidates, tagged - len(taggedCands)
-	}
-
-	// Delete non-state versions first so the survivor is the most useful one.
-	slices.SortStableFunc(taggedCands, func(a, b int) int {
-		as, bs := hasStateTag(candidates[a].Tags), hasStateTag(candidates[b].Tags)
-		switch {
-		case as && !bs:
-			return 1
-		case !as && bs:
-			return -1
-		}
-		return 0
-	})
-
-	drop := make([]int, 0, len(taggedCands)-removable)
-	for _, idx := range taggedCands[removable:] {
-		drop = append(drop, idx)
-	}
-	for i := len(drop) - 1; i >= 0; i-- {
-		candidates = slices.Delete(candidates, drop[i], drop[i]+1)
-	}
-	return candidates, tagged - removable
-}
-
-func hasStateTag(tags []string) bool {
-	return slices.ContainsFunc(tags, func(tag string) bool {
-		return strings.HasPrefix(tag, stateTagPrefix)
-	})
+	return candidates, skipped, taggedTotal - taggedCandidates
 }
 
 // verifySurvivingManifests re-reads every state, marker and history manifest
-// after the deletions, so a purge that broke the repository fails loudly.
-func (c *Client) verifySurvivingManifests(ctx context.Context) error {
+// captured in T₀ whose digest no confirmed deletion removed, so a purge that
+// broke the repository fails loudly. It never re-lists tags: T₀ is the
+// reference, and the tags of a deleted version leave with it.
+func (c *Client) verifySurvivingManifests(ctx context.Context, inventory map[string]ocispec.Descriptor, deleted []PurgeCandidate) error {
 	failure := func(tag string, err error) error {
 		if ctxErr := ctx.Err(); ctxErr != nil && !errors.Is(err, ctxErr) {
 			err = fmt.Errorf("%w: %w", ctxErr, err)
@@ -370,19 +380,29 @@ func (c *Client) verifySurvivingManifests(ctx context.Context) error {
 			Err: err,
 		}
 	}
-	tags, err := listRepoTags(ctx, c.repoClient.inner)
-	if err != nil {
+	if err := ctx.Err(); err != nil {
 		return failure("", err)
 	}
-	for _, tag := range tags {
+	removed := make(map[string]struct{}, len(deleted))
+	for _, cand := range deleted {
+		removed[cand.Digest] = struct{}{}
+	}
+	for _, tag := range slices.Sorted(maps.Keys(inventory)) {
 		if !strings.HasPrefix(tag, stateTagPrefix) &&
 			!strings.HasPrefix(tag, markerTagPrefix) &&
 			!strings.HasPrefix(tag, stateVersionTagPrefix) {
 			continue
 		}
+		want := inventory[tag]
+		if _, gone := removed[want.Digest.String()]; gone {
+			continue // the version deletion took this alias with it
+		}
 		desc, err := resolveCopyTag(ctx, c.repoClient.inner, tag)
 		if err != nil {
 			return failure(tag, err)
+		}
+		if desc.Digest != want.Digest {
+			return failure(tag, fmt.Errorf("moved from %s to %s after purge", want.Digest, desc.Digest))
 		}
 		if _, err := copyManifestFromDescriptor(ctx, c.repoClient.inner, desc); err != nil {
 			return failure(tag, err)

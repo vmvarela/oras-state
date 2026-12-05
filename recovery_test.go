@@ -437,6 +437,42 @@ func TestRetention_PreservesLegacyUnmarkedAndSharedAliases(t *testing.T) {
 	}
 }
 
+// TestRetention_ForeignAliasPreservesVerifiedHistoryGroup — a retired
+// verified history manifest that ALSO carries a foreign alias (a user tag, a
+// foreign workspace, anything outside the retire set) must survive retention
+// wholesale: delete-by-digest would detach the foreign tag too.
+func TestRetention_ForeignAliasPreservesVerifiedHistoryGroup(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeORASRepo()
+	track := &deleteTrackingRepo{delegatingRepo: delegatingRepo{inner: fake}}
+	repo := &orasRepositoryClient{inner: track, repository: "example.com/test/repo"}
+	wc := newRemoteClient(repo, "default")
+	wc.client.config.MaxVersions = 1
+
+	// v1: exact verified history — the retire candidate; v2: retained.
+	retired := seedVersionManifest(ctx, t, fake, wc, 1, "marked-v1", true, artifactTypeState)
+	seedVersionManifest(ctx, t, fake, wc, 2, "marked-v2", true, artifactTypeState)
+	// A foreign alias shares the retired digest.
+	if err := fake.Tag(ctx, retired, "alias-foreign"); err != nil {
+		t.Fatalf("tag foreign alias: %v", err)
+	}
+
+	current := ocispec.Descriptor{Digest: digest.Digest("sha256:" + strings.Repeat("0", 64))}
+	if err := wc.enforceVersionRetention(ctx, current, []int{1, 2}); err != nil {
+		t.Fatalf("enforceVersionRetention: %v", err)
+	}
+
+	if len(track.deleted) != 0 {
+		t.Fatalf("deleted digests = %v, want none (foreign alias shares the retired digest)", track.deleted)
+	}
+	if _, err := fake.Resolve(ctx, wc.versionTagFor(1)); err != nil {
+		t.Errorf("retired version tag removed despite foreign alias: %v", err)
+	}
+	if _, err := fake.Resolve(ctx, "alias-foreign"); err != nil {
+		t.Errorf("foreign alias removed by retention: %v", err)
+	}
+}
+
 // retentionGateRepo gates the Delete of a specific digest (the old verified
 // history manifest) after retention's final descriptor validation, giving
 // the test a deterministic window; everything else delegates.

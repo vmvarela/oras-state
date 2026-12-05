@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"testing/synctest"
@@ -326,7 +327,7 @@ func TestPurge_Verification(t *testing.T) {
 				}
 				if tt.cancelAfterDeletion {
 					wantTag = ""
-					message = "verification incomplete while listing"
+					message = "verification incomplete before checking"
 				}
 				if !errors.As(err, &verifyErr) || verifyErr.Incomplete != incomplete || verifyErr.Tag != wantTag ||
 					!strings.Contains(err.Error(), message) {
@@ -507,5 +508,306 @@ func TestPurge_SkipsCandidateReferencedOnlyByForeignLiveTag(t *testing.T) {
 	}
 	if len(report.Deleted) != 1 || report.Deleted[0].VersionID != 2 {
 		t.Errorf("report.Deleted = %+v, want version 2", report.Deleted)
+	}
+}
+
+// purgeUntaggedManifest pushes a manifest without tagging it, like a GHCR
+// version whose tags all moved away.
+func purgeUntaggedManifest(t *testing.T, repo *fakeORASRepo) ocispec.Descriptor {
+	t.Helper()
+	desc, err := oras.PackManifest(context.Background(), repo, oras.PackManifestVersion1_1, "application/vnd.test.state", oras.PackManifestOptions{})
+	if err != nil {
+		t.Fatalf("pack manifest: %v", err)
+	}
+	return desc
+}
+
+// TestPurge_DryRunAndApplyAgreeOnCandidates pins the single-inventory
+// contract: both modes run the same selection over T₀ and report identical
+// Candidates and Skipped. The fixture mixes a stale-metadata version (its
+// stver tag lives on another digest), an otherwise eligible version whose
+// digest also carries a non-excess alias, retained history and untagged
+// garbage, so any metadata-only or apply-time-only selection diverges.
+func TestPurge_DryRunAndApplyAgreeOnCandidates(t *testing.T) {
+	repo := newFakeORASRepo()
+	id := testWorkspaceTag(t, "default")
+	stver1 := fmt.Sprintf("stver-%s-v1", id)
+	stver2 := fmt.Sprintf("stver-%s-v2", id)
+	d1 := seedManifest(t, repo, stver1)
+	if err := repo.Tag(context.Background(), d1, "alias-"+id); err != nil {
+		t.Fatalf("tag alias: %v", err)
+	}
+	d2 := seedManifest(t, repo, stver2)
+	stale := purgeUntaggedManifest(t, repo)
+
+	versions := []githubPackageVersion{
+		// Metadata claims stver-v1, but the live tag points at d1.
+		purgeVersion(10, stale.Digest.String(), []string{stver1}, time.Hour),
+		purgeVersion(1, d1.Digest.String(), []string{stver1}, time.Hour),
+		purgeVersion(2, d2.Digest.String(), []string{stver2}, time.Hour),
+		purgeVersion(3, "sha256:"+strings.Repeat("03", 32), nil, time.Hour),
+	}
+
+	var deletes []string
+	c := newPurgeClient(t, repo, 1, func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodDelete {
+			deletes = append(deletes, r.URL.Path)
+			return fakeGitHubResponse(http.StatusNoContent, ""), nil
+		}
+		return fakeGitHubResponse(http.StatusOK, purgeVersionsBody(versions)), nil
+	})
+
+	dry, err := c.Purge(context.Background(), PurgeOptions{})
+	if err != nil {
+		t.Fatalf("dry-run purge: %v", err)
+	}
+	applied, err := c.Purge(context.Background(), PurgeOptions{Apply: true})
+	if err != nil {
+		t.Fatalf("apply purge: %v", err)
+	}
+
+	if !reflect.DeepEqual(dry.Candidates, applied.Candidates) {
+		t.Errorf("Candidates differ between modes: dry = %+v, apply = %+v", dry.Candidates, applied.Candidates)
+	}
+	if !reflect.DeepEqual(dry.Skipped, applied.Skipped) {
+		t.Errorf("Skipped differ between modes: dry = %q, apply = %q", dry.Skipped, applied.Skipped)
+	}
+	// Only the untagged orphan is deletable: keep=1 retains stver-v2, the
+	// stale version disagrees with the registry, and the alias protects d1.
+	if len(applied.Candidates) != 1 || applied.Candidates[0].VersionID != 3 {
+		t.Errorf("Candidates = %+v, want only untagged version 3", applied.Candidates)
+	}
+	var staleSkip, foreignSkip bool
+	for _, s := range applied.Skipped {
+		if strings.Contains(s, "disagree") && strings.Contains(s, stale.Digest.String()) {
+			staleSkip = true
+		}
+		if strings.Contains(s, "referenced by a live tag") && strings.Contains(s, d1.Digest.String()) {
+			foreignSkip = true
+		}
+	}
+	if !staleSkip {
+		t.Errorf("Skipped = %q, want a disagreement reason naming digest %s", applied.Skipped, stale.Digest)
+	}
+	if !foreignSkip {
+		t.Errorf("Skipped = %q, want a live-tag reason naming digest %s", applied.Skipped, d1.Digest)
+	}
+	if len(deletes) != 1 || !strings.HasSuffix(deletes[0], "/versions/3") {
+		t.Errorf("deleted paths = %v, want only /versions/3", deletes)
+	}
+	if len(applied.Deleted) != 1 || applied.Deleted[0].VersionID != 3 {
+		t.Errorf("report.Deleted = %+v, want version 3", applied.Deleted)
+	}
+}
+
+// TestPurge_SkipsStaleMetadataTag covers a metadata stver-* tag that points
+// at another digest: the version must be reported as a disagreement and never
+// deleted, while the version that really carries the excess tag goes.
+func TestPurge_SkipsStaleMetadataTag(t *testing.T) {
+	repo := newFakeORASRepo()
+	id := testWorkspaceTag(t, "default")
+	stver1 := fmt.Sprintf("stver-%s-v1", id)
+	stver2 := fmt.Sprintf("stver-%s-v2", id)
+	d1 := seedManifest(t, repo, stver1)
+	d2 := seedManifest(t, repo, stver2)
+	stale := purgeUntaggedManifest(t, repo)
+
+	versions := []githubPackageVersion{
+		purgeVersion(10, stale.Digest.String(), []string{stver1}, time.Hour),
+		purgeVersion(1, d1.Digest.String(), []string{stver1}, time.Hour),
+		purgeVersion(2, d2.Digest.String(), []string{stver2}, time.Hour),
+	}
+
+	var deletes []string
+	c := newPurgeClient(t, repo, 1, func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodDelete {
+			deletes = append(deletes, r.URL.Path)
+			return fakeGitHubResponse(http.StatusNoContent, ""), nil
+		}
+		return fakeGitHubResponse(http.StatusOK, purgeVersionsBody(versions)), nil
+	})
+
+	report, err := c.Purge(context.Background(), PurgeOptions{Apply: true})
+	if err != nil {
+		t.Fatalf("purge: %v", err)
+	}
+
+	if len(deletes) != 1 || !strings.HasSuffix(deletes[0], "/versions/1") {
+		t.Errorf("deleted paths = %v, want only the real stver-v1 version 1", deletes)
+	}
+	if len(report.Deleted) != 1 || report.Deleted[0].VersionID != 1 {
+		t.Errorf("report.Deleted = %+v, want version 1", report.Deleted)
+	}
+	for _, cand := range report.Candidates {
+		if cand.VersionID == 10 {
+			t.Errorf("stale version 10 must not be a candidate: %+v", cand)
+		}
+	}
+	var staleSkip bool
+	for _, s := range report.Skipped {
+		if strings.Contains(s, "disagree") && strings.Contains(s, stale.Digest.String()) {
+			staleSkip = true
+		}
+	}
+	if !staleSkip {
+		t.Errorf("Skipped = %q, want a disagreement reason naming digest %s", report.Skipped, stale.Digest)
+	}
+}
+
+// TestPurge_DryRunSkipsDigestReferencedByNonExcessTag covers a digest that
+// carries its excess history tag plus a non-excess live alias: the version is
+// reported as skipped, not selected, even in a dry run.
+func TestPurge_DryRunSkipsDigestReferencedByNonExcessTag(t *testing.T) {
+	repo := newFakeORASRepo()
+	id := testWorkspaceTag(t, "default")
+	seedManifest(t, repo, "state-"+id)
+	seedManifest(t, repo, "wsmeta-"+id)
+
+	var versions []githubPackageVersion
+	for i := 1; i <= 4; i++ {
+		tag := fmt.Sprintf("stver-%s-v%d", id, i)
+		desc := seedManifest(t, repo, tag)
+		if i == 1 {
+			if err := repo.Tag(context.Background(), desc, "alias-"+id); err != nil {
+				t.Fatalf("tag alias: %v", err)
+			}
+		}
+		versions = append(versions, purgeVersion(int64(i), desc.Digest.String(), []string{tag}, time.Hour))
+	}
+
+	c := newPurgeClient(t, repo, 2, func(r *http.Request) (*http.Response, error) {
+		return fakeGitHubResponse(http.StatusOK, purgeVersionsBody(versions)), nil
+	})
+
+	report, err := c.Purge(context.Background(), PurgeOptions{})
+	if err != nil {
+		t.Fatalf("dry-run purge: %v", err)
+	}
+
+	if len(report.Candidates) != 1 || report.Candidates[0].VersionID != 2 {
+		t.Errorf("Candidates = %+v, want only version 2 (v1 carries the alias)", report.Candidates)
+	}
+	var foreignSkip bool
+	for _, s := range report.Skipped {
+		if strings.Contains(s, "referenced by a live tag") && strings.Contains(s, versions[0].Name) {
+			foreignSkip = true
+		}
+	}
+	if !foreignSkip {
+		t.Errorf("Skipped = %q, want a live-tag reason naming digest %s", report.Skipped, versions[0].Name)
+	}
+}
+
+// TestPurge_KeepsOneTaggedVersionWhenAllTaggedAreCandidates covers the last
+// tagged guard: the only metadata-tagged versions are both excess history,
+// but one must survive because GHCR rejects deleting the last tagged version.
+// The kept version's live stver tag sits on a version with empty metadata,
+// which does not count as tagged.
+func TestPurge_KeepsOneTaggedVersionWhenAllTaggedAreCandidates(t *testing.T) {
+	repo := newFakeORASRepo()
+	id := testWorkspaceTag(t, "default")
+	d1 := seedManifest(t, repo, fmt.Sprintf("stver-%s-v1", id))
+	d2 := seedManifest(t, repo, fmt.Sprintf("stver-%s-v2", id))
+	d3 := seedManifest(t, repo, fmt.Sprintf("stver-%s-v3", id))
+
+	versions := []githubPackageVersion{
+		purgeVersion(1, d1.Digest.String(), []string{fmt.Sprintf("stver-%s-v1", id)}, time.Hour),
+		purgeVersion(2, d2.Digest.String(), []string{fmt.Sprintf("stver-%s-v2", id)}, time.Hour),
+		// Metadata is empty although live stver-v3 resolves to this digest.
+		purgeVersion(3, d3.Digest.String(), nil, time.Hour),
+	}
+
+	var deletes []string
+	c := newPurgeClient(t, repo, 1, func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodDelete {
+			deletes = append(deletes, r.URL.Path)
+			return fakeGitHubResponse(http.StatusNoContent, ""), nil
+		}
+		return fakeGitHubResponse(http.StatusOK, purgeVersionsBody(versions)), nil
+	})
+
+	report, err := c.Purge(context.Background(), PurgeOptions{Apply: true})
+	if err != nil {
+		t.Fatalf("purge: %v", err)
+	}
+
+	if len(report.Candidates) != 1 || report.Candidates[0].VersionID != 1 {
+		t.Errorf("Candidates = %+v, want only version 1; version 2 is the last tagged one", report.Candidates)
+	}
+	if len(deletes) != 1 || !strings.HasSuffix(deletes[0], "/versions/1") {
+		t.Errorf("deleted paths = %v, want only /versions/1", deletes)
+	}
+	if len(report.Skipped) != 1 ||
+		!strings.Contains(report.Skipped[0], "last tagged version") ||
+		!strings.Contains(report.Skipped[0], d2.Digest.String()) {
+		t.Errorf("Skipped = %q, want a last-tagged reason naming digest %s", report.Skipped, d2.Digest)
+	}
+}
+
+// TestPurge_VerificationDetectsProtectedTagChange deletes an untagged version
+// while a protected state tag vanishes or moves in the DELETE handler. The
+// verification must fail against T₀ (it never re-lists) and still report the
+// confirmed deletion.
+func TestPurge_VerificationDetectsProtectedTagChange(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		mutate func(t *testing.T, repo *fakeORASRepo, tag string)
+	}{
+		{
+			name: "moved",
+			mutate: func(t *testing.T, repo *fakeORASRepo, tag string) {
+				other := seedManifest(t, repo, "other-tag")
+				if err := repo.Tag(context.Background(), other, tag); err != nil {
+					t.Fatalf("move tag: %v", err)
+				}
+			},
+		},
+		{
+			name: "vanished",
+			mutate: func(t *testing.T, repo *fakeORASRepo, tag string) {
+				repo.mu.Lock()
+				delete(repo.tags, tag)
+				repo.mu.Unlock()
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			repo := newFakeORASRepo()
+			id := testWorkspaceTag(t, "default")
+			tag := "state-" + id
+			state := seedManifest(t, repo, tag)
+
+			versions := []githubPackageVersion{
+				purgeVersion(7, "sha256:"+strings.Repeat("07", 32), nil, time.Hour),
+				purgeVersion(8, state.Digest.String(), []string{tag}, time.Hour),
+			}
+
+			mutated := false
+			c := newPurgeClient(t, repo, 0, func(r *http.Request) (*http.Response, error) {
+				if r.Method == http.MethodDelete {
+					if !mutated {
+						mutated = true
+						tt.mutate(t, repo, tag)
+					}
+					return fakeGitHubResponse(http.StatusNoContent, ""), nil
+				}
+				return fakeGitHubResponse(http.StatusOK, purgeVersionsBody(versions)), nil
+			})
+
+			report, err := c.Purge(context.Background(), PurgeOptions{Apply: true})
+			var verifyErr *PurgeVerificationError
+			if !errors.As(err, &verifyErr) {
+				t.Fatalf("Purge error = %v (%T), want *PurgeVerificationError", err, err)
+			}
+			if verifyErr.Incomplete {
+				t.Errorf("Incomplete = true, want a completed check that failed")
+			}
+			if verifyErr.Tag != tag {
+				t.Errorf("Tag = %q, want %q", verifyErr.Tag, tag)
+			}
+			if len(report.Deleted) != 1 || report.Deleted[0].VersionID != 7 {
+				t.Errorf("report.Deleted = %+v, want the confirmed version 7", report.Deleted)
+			}
+		})
 	}
 }

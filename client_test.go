@@ -292,49 +292,6 @@ func (r *blockingRepo) Tags(ctx context.Context, last string, fn func(tags []str
 	return ctx.Err()
 }
 
-// concurrencyTrackingRepo tracks the number of concurrent calls to Resolve.
-type concurrencyTrackingRepo struct {
-	delegatingRepo
-	mu             sync.Mutex
-	maxConcurrent  int
-	currentRunning int
-	inflight       map[string]bool
-}
-
-func newConcurrencyTrackingRepo(inner *fakeORASRepo) *concurrencyTrackingRepo {
-	return &concurrencyTrackingRepo{
-		delegatingRepo: delegatingRepo{inner: inner},
-		inflight:       make(map[string]bool),
-	}
-}
-
-func (r *concurrencyTrackingRepo) resolveStarted(reference string) int {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	if r.inflight[reference] {
-		return -1 // duplicate
-	}
-	r.inflight[reference] = true
-	r.currentRunning++
-	if r.currentRunning > r.maxConcurrent {
-		r.maxConcurrent = r.currentRunning
-	}
-	return r.currentRunning
-}
-
-func (r *concurrencyTrackingRepo) resolveFinished(reference string) {
-	r.mu.Lock()
-	defer r.mu.Unlock()
-	delete(r.inflight, reference)
-	r.currentRunning--
-}
-
-func (r *concurrencyTrackingRepo) Resolve(ctx context.Context, reference string) (ocispec.Descriptor, error) {
-	r.resolveStarted(reference)
-	defer r.resolveFinished(reference)
-	return r.delegatingRepo.Resolve(ctx, reference)
-}
-
 // ─── Lock contention tests ────────────────────────────────────────────────────
 
 func TestRemoteClient_LockContentionAndUnlockMismatch(t *testing.T) {
@@ -480,6 +437,21 @@ func TestDelete_ReturnsErrorOnDeleteFailure(t *testing.T) {
 	}
 }
 
+func TestDelete_MissingRepositoryIsNoOp(t *testing.T) {
+	ctx := context.Background()
+	c := newTestClient(&orasRepositoryClient{
+		repository: "example/missing",
+		inner:      &tagsErrorRepo{delegatingRepo: delegatingRepo{inner: newFakeORASRepo()}, err: errdef.ErrNotFound},
+	})
+
+	if err := c.Delete(ctx, "default"); err != nil {
+		t.Fatalf("Delete on a missing repository = %v, want nil", err)
+	}
+	if err := c.DeleteWorkspace(ctx, "default"); err != nil {
+		t.Fatalf("DeleteWorkspace on a missing repository = %v, want nil", err)
+	}
+}
+
 func TestDelete_SucceedsNormally(t *testing.T) {
 	ctx := context.Background()
 	fake := newFakeORASRepo()
@@ -586,6 +558,116 @@ func TestDelete_GHCRFallbackCallsPackagesAPI(t *testing.T) {
 	}
 	if deletePath != "/orgs/myorg/packages/container/myrepo/versions/11" {
 		t.Errorf("delete path = %q, want /orgs/myorg/packages/container/myrepo/versions/11", deletePath)
+	}
+}
+
+// TestDelete_OwnHistoryAliasOnStateDigestRemoved — README contract: deleting a
+// manifest also removes own history tags that point to the same digest. A
+// verified history manifest that is also the current state carries its own
+// stver-* alias on the state digest; Delete must remove the digest once (both
+// tags go with it) instead of refusing it as foreign.
+func TestDelete_OwnHistoryAliasOnStateDigestRemoved(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeORASRepo()
+	track := &deleteTrackingRepo{delegatingRepo: delegatingRepo{inner: fake}}
+	repo := &orasRepositoryClient{inner: track, repository: "example.com/test/repo"}
+	c := newTestClient(repo)
+	wc := newRemoteClient(repo, "default")
+
+	// Seed a verified history manifest for v1 and make it the current state:
+	// the state digest now carries its own version-tag alias.
+	history := seedVersionManifest(ctx, t, fake, wc, 1, "state-as-history", true, artifactTypeState)
+	if err := fake.Tag(ctx, history, wc.stateTag); err != nil {
+		t.Fatalf("tag state: %v", err)
+	}
+
+	if err := c.Delete(ctx, "default"); err != nil {
+		t.Fatalf("Delete with own history alias = %v, want nil", err)
+	}
+	if len(track.deleted) != 1 || track.deleted[0] != history.Digest {
+		t.Fatalf("deleted digests = %v, want exactly [%s]", track.deleted, history.Digest)
+	}
+	for _, tag := range []string{wc.stateTag, wc.versionTagFor(1)} {
+		if _, err := fake.Resolve(ctx, tag); !errors.Is(err, errdef.ErrNotFound) {
+			t.Errorf("tag %q after Delete = %v, want removed with the shared digest", tag, err)
+		}
+	}
+}
+
+// TestDelete_ForeignAliasBlocksBeforeAnyDelete — a tag this Delete is not
+// authorized to remove shares the state digest: delete-by-digest would detach
+// it too, so Delete must fail closed with ErrForeignAlias and delete NOTHING.
+func TestDelete_ForeignAliasBlocksBeforeAnyDelete(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeORASRepo()
+	track := &deleteTrackingRepo{delegatingRepo: delegatingRepo{inner: fake}}
+	repo := &orasRepositoryClient{inner: track, repository: "example.com/test/repo"}
+	c := newTestClient(repo)
+	wc := newWorkspaceClient(c, "default")
+	if err := c.Put(ctx, "default", []byte("state")); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	stateDesc := mustResolve(ctx, t, fake, wc.stateTag)
+	markerDesc := mustResolve(ctx, t, fake, wc.markerTag)
+	if err := fake.Tag(ctx, stateDesc, "alias-foreign"); err != nil {
+		t.Fatalf("tag foreign alias: %v", err)
+	}
+
+	err := c.Delete(ctx, "default")
+	if !errors.Is(err, ErrForeignAlias) {
+		t.Fatalf("Delete = %v, want ErrForeignAlias", err)
+	}
+	if !strings.Contains(err.Error(), "alias-foreign") {
+		t.Errorf("error = %v, want it to name the offending tag", err)
+	}
+	if len(track.deleted) != 0 {
+		t.Fatalf("deleted digests = %v, want none before the failure", track.deleted)
+	}
+	if got, rerr := fake.Resolve(ctx, wc.stateTag); rerr != nil || got.Digest != stateDesc.Digest {
+		t.Errorf("state tag after refused Delete = (%v, %v), want intact", got.Digest, rerr)
+	}
+	if got, rerr := fake.Resolve(ctx, wc.markerTag); rerr != nil || got.Digest != markerDesc.Digest {
+		t.Errorf("marker after refused Delete = (%v, %v), want intact", got.Digest, rerr)
+	}
+}
+
+// TestDeleteWorkspace_GHCRFallbackUsesOwnedTag — on a delete-unsupported
+// registry (HTTP 405) DeleteWorkspace must route the digest deletion through
+// the GHCR Packages API using an OWNED tag of the group as the fallback tag,
+// and delete the pinned digest that tag was inventoried with.
+func TestDeleteWorkspace_GHCRFallbackUsesOwnedTag(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeORASRepo()
+	normalRepo := &orasRepositoryClient{inner: fake}
+	wc := newRemoteClient(normalRepo, "default")
+	if err := wc.put(ctx, []byte("state-data")); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	desc := mustResolve(ctx, t, fake, wc.stateTag)
+
+	var deletePath string
+	ghcrClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.Method == http.MethodGet {
+			return fakeGitHubResponse(http.StatusOK,
+				ghcrVersionsBody(map[int64][]string{7: {wc.stateTag}}, desc.Digest.String())), nil
+		}
+		deletePath = r.URL.Path
+		return fakeGitHubResponse(http.StatusNoContent, ""), nil
+	})}
+	unsupportedRepo := &deleteUnsupportedRepo{delegatingRepo: delegatingRepo{inner: fake}}
+	repo := &orasRepositoryClient{
+		inner:        unsupportedRepo,
+		repository:   "ghcr.io/myorg/myrepo",
+		credentialFn: resolveCredentials("ghcr.io", Config{Token: "tok-123"}),
+		httpClient:   ghcrClient,
+	}
+
+	c := newTestClient(repo)
+	if err := c.DeleteWorkspace(ctx, "default"); err != nil {
+		t.Fatalf("DeleteWorkspace with GHCR fallback: %v", err)
+	}
+	if deletePath != "/orgs/myorg/packages/container/myrepo/versions/7" {
+		t.Errorf("delete path = %q, want /orgs/myorg/packages/container/myrepo/versions/7 (the owned state tag's version)", deletePath)
 	}
 }
 
@@ -1037,6 +1119,41 @@ func TestRemoteClient_Put_PropagatesVersionLookupError(t *testing.T) {
 	// was written.
 	if len(fake.tags) != 0 {
 		t.Errorf("put wrote tags despite version lookup failure: %v", fake.tags)
+	}
+}
+
+// TestPut_MissingVersionTagContentFailsClosed — the next-version preflight
+// treats a version tag that RESOLVES but whose manifest blob is missing as
+// occupied, not free: publishing over it would destroy the only record of that
+// history. Put must fail with the offending tag named and publish nothing.
+func TestPut_MissingVersionTagContentFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeORASRepo()
+	repo := &orasRepositoryClient{inner: fake}
+	c := newTestClient(repo)
+	c.config.MaxVersions = 2
+	wc := newWorkspaceClient(c, "default")
+
+	if err := c.Put(ctx, "default", []byte("v1")); err != nil {
+		t.Fatalf("seed put: %v", err)
+	}
+	c.WaitForRetention()
+	stateBefore := mustResolve(ctx, t, fake, wc.stateTag)
+
+	// The destination tag of the NEXT publication resolves, but its manifest
+	// content is gone from the registry.
+	nextTag := wc.versionTagFor(2)
+	tagWithoutBlob(t, ctx, fake, nextTag)
+
+	err := c.Put(ctx, "default", []byte("v2"))
+	if err == nil {
+		t.Fatal("Put over a version tag with missing manifest content = nil, want error")
+	}
+	if !strings.Contains(err.Error(), nextTag) {
+		t.Errorf("error = %v, want it to name version tag %q", err, nextTag)
+	}
+	if got := mustResolve(ctx, t, fake, wc.stateTag); got.Digest != stateBefore.Digest {
+		t.Errorf("state tag moved to %s; no publication must have started", got.Digest)
 	}
 }
 
@@ -1657,105 +1774,6 @@ func TestDelete_PropagatesCallerDeadline(t *testing.T) {
 	}
 }
 
-// tagMissingRepo makes Resolve report the given not-found error for
-// missingTag only, delegating everything else.
-type tagMissingRepo struct {
-	delegatingRepo
-	missingTag string
-	notFound   error
-}
-
-func (r *tagMissingRepo) Resolve(ctx context.Context, reference string) (ocispec.Descriptor, error) {
-	if reference == r.missingTag {
-		return ocispec.Descriptor{}, r.notFound
-	}
-	return r.delegatingRepo.Resolve(ctx, reference)
-}
-
-// TestGroupVersionsByDigest_ToleratesConcurrentTagDeletion: a tag may vanish
-// between the Tags listing and per-tag Resolve (another retention running
-// concurrently). A 404 for a single tag must be skipped, not fail the whole
-// grouping; other tags are still grouped. Non-404 errors keep propagating
-// (TestGroupVersionsByDigest_PropagatesResolveError).
-func TestGroupVersionsByDigest_ToleratesConcurrentTagDeletion(t *testing.T) {
-	for _, tc := range []struct {
-		name     string
-		notFound error
-	}{
-		{name: "errdef.ErrNotFound", notFound: errdef.ErrNotFound},
-		{name: "404 ErrorResponse", notFound: &orasErrcode.ErrorResponse{StatusCode: http.StatusNotFound}},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			ctx := context.Background()
-			fake := newFakeORASRepo()
-
-			for i, data := range []string{"v1-data", "v2-data"} {
-				desc := ocispec.Descriptor{
-					MediaType: ocispec.MediaTypeImageManifest,
-					Digest:    digest.FromBytes([]byte(data)),
-					Size:      int64(len(data)),
-				}
-				if err := fake.Push(ctx, desc, bytes.NewReader([]byte(data))); err != nil {
-					t.Fatalf("push v%d: %v", i+1, err)
-				}
-				repo := &orasRepositoryClient{inner: fake}
-				c := newRemoteClient(repo, "default")
-				if err := fake.Tag(ctx, desc, c.versionTagFor(i+1)); err != nil {
-					t.Fatalf("tag v%d: %v", i+1, err)
-				}
-			}
-
-			missingRepo := &tagMissingRepo{
-				delegatingRepo: delegatingRepo{inner: fake},
-				missingTag:     stateVersionTagPrefix + workspaceTagFor("default") + stateVersionTagSeparator + "2",
-				notFound:       tc.notFound,
-			}
-			c := newRemoteClient(&orasRepositoryClient{inner: missingRepo}, "default")
-
-			groups, err := c.groupVersionsByDigest(ctx, []int{1, 2}, "sha256:"+strings.Repeat("0", 64))
-			if err != nil {
-				t.Fatalf("groupVersionsByDigest: %v", err)
-			}
-
-			// v1 is still grouped; v2 (404) is skipped without failing.
-			found := map[string]bool{}
-			for _, g := range groups {
-				for _, tag := range g.tags {
-					found[tag] = true
-				}
-			}
-			if !found[c.versionTagFor(1)] {
-				t.Errorf("expected %q to be grouped, groups = %+v", c.versionTagFor(1), groups)
-			}
-			if found[c.versionTagFor(2)] {
-				t.Errorf("expected vanished tag %q to be skipped, groups = %+v", c.versionTagFor(2), groups)
-			}
-		})
-	}
-}
-
-func TestGroupVersionsByDigest_PropagatesResolveError(t *testing.T) {
-	// Regression: a Resolve failure for a version tag used to be silently
-	// skipped, hiding retention failures. It must now surface with tag
-	// context.
-	ctx := context.Background()
-	fake := newFakeORASRepo()
-	failRepo := &resolveFailingRepo{
-		delegatingRepo: delegatingRepo{inner: fake},
-		resolveErr:     errors.New("resolve boom"),
-	}
-	repo := &orasRepositoryClient{inner: failRepo}
-	c := newRemoteClient(repo, "default")
-
-	_, err := c.groupVersionsByDigest(ctx, []int{1}, "sha256:"+strings.Repeat("0", 64))
-	if err == nil {
-		t.Fatal("expected resolve error to propagate, got nil")
-	}
-	if !strings.Contains(err.Error(), c.versionTagFor(1)) {
-		t.Errorf("error = %v, want it to mention tag %q", err, c.versionTagFor(1))
-	}
-}
-
 func TestRemoteClient_Lock_SameGenerationRaceDetectedByHolderID(t *testing.T) {
 	ctx := context.Background()
 	fake := newFakeORASRepo()
@@ -2082,91 +2100,6 @@ func TestListWorkspacesFromTags_contextCancellation(t *testing.T) {
 	_, err := listWorkspacesFromTags(ctx, repo)
 	if err == nil {
 		t.Fatal("expected error after context cancellation")
-	}
-}
-
-// ─── GroupVersionsByDigest tests ──────────────────────────────────────────────
-
-func TestGroupVersionsByDigest_parallelResolution(t *testing.T) {
-	ctx := context.Background()
-	fake := newFakeORASRepo()
-	trackingRepo := newConcurrencyTrackingRepo(fake)
-	repo := &orasRepositoryClient{inner: trackingRepo}
-	c := newRemoteClient(repo, "default")
-	c.client.config.MaxVersions = 5
-
-	// Put 5 states so version tags are created.
-	for i := 1; i <= 5; i++ {
-		if err := c.put(ctx, []byte(fmt.Sprintf("state-%d", i))); err != nil {
-			t.Fatalf("put %d: %v", i, err)
-		}
-	}
-	c.client.retentionWg.Wait()
-
-	versions := []int{1, 2, 3, 4, 5}
-	// Resolve current state to get its digest.
-	_, fmDesc, err := c.fetchManifestWithDesc(ctx, c.stateTag)
-	if err != nil {
-		t.Fatalf("fetchManifestWithDesc: %v", err)
-	}
-	currentDigest := fmDesc.Digest.String()
-
-	groups, err := c.groupVersionsByDigest(ctx, versions, currentDigest)
-	if err != nil {
-		t.Fatalf("groupVersionsByDigest: %v", err)
-	}
-
-	// Verify we got some groups (at least current state's group exists).
-	if len(groups) == 0 {
-		t.Error("expected at least one digest group")
-	}
-
-	// The current digest should not appear in any group.
-	for key, group := range groups {
-		if key == currentDigest {
-			t.Errorf("current digest %s should not appear in groups", key)
-		}
-		for _, tag := range group.tags {
-			if tag == c.stateTag {
-				t.Errorf("state tag should not be in groups: %s", tag)
-			}
-		}
-	}
-}
-
-func TestGroupVersionsByDigest_skipsCurrentDigest(t *testing.T) {
-	ctx := context.Background()
-	fake := newFakeORASRepo()
-	repo := &orasRepositoryClient{inner: fake}
-	c := newRemoteClient(repo, "default")
-	c.client.config.MaxVersions = 3
-
-	for i := 1; i <= 3; i++ {
-		if err := c.put(ctx, []byte(fmt.Sprintf("state-%d", i))); err != nil {
-			t.Fatalf("put %d: %v", i, err)
-		}
-	}
-	c.client.retentionWg.Wait()
-
-	_, fmDesc, err := c.fetchManifestWithDesc(ctx, c.stateTag)
-	if err != nil {
-		t.Fatalf("fetchManifestWithDesc: %v", err)
-	}
-	currentDigest := fmDesc.Digest.String()
-
-	// The current state is the latest. Version 1 and 2 are older versions.
-	// After retention with max=3, all 3 versions should still exist.
-	versions := []int{1, 2, 3}
-	groups, err := c.groupVersionsByDigest(ctx, versions, currentDigest)
-	if err != nil {
-		t.Fatalf("groupVersionsByDigest: %v", err)
-	}
-
-	// Current digest should not be in any group.
-	for key := range groups {
-		if key == currentDigest {
-			t.Errorf("current digest %s should not be in groups", key)
-		}
 	}
 }
 
