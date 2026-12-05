@@ -110,6 +110,7 @@ Versioned `Put` reads the current version after checking the workspace marker (h
 Generation-aware lock metadata and bounded read-back checks help detect ambiguous writes, but you still need to coordinate writers.
 
 - `ErrMutableTagMoved`: stop and inspect the state; don't blindly retry the publication.
+- `ErrForeignAlias`: a tag outside the operation's ownership shares a digest it would delete. Inspect the tag; stop all writers before retrying.
 - `PartialPublicationError`: a later step, such as publishing the history tag, failed after the main state tag was published. Do not treat it as a rollback or assume that revision is still current.
 
 ## Workspaces and explicit deletion
@@ -118,9 +119,10 @@ Generation-aware lock metadata and bounded read-back checks help detect ambiguou
 - **Recovery marker:** The first hashed `Put` writes a `wsmeta-` marker before state. A marker write failure aborts publication; a later initialization failure leaves the marker, and `Get`, `Put`, and `Lock` refuse to treat marker-only state as new. The marker is not a transaction or fence and cannot detect state lost before the workspace was marked. Locking, unlocking, and history reads do not create or require it.
 - **Listing:** In the hashed layout, `List` reads only the manifests for `state-` and `wsmeta-` tags to find names. It checks the naming of history, lock, and unlock tags without reading their content; operations using those manifests still validate them.
 - **Existence:** `WorkspaceExists` probes one workspace's own tags and does not validate the layout of the whole repository. A negative legacy probe for `default` falls back to `List` to check for the implicit default of an empty repository. Legacy `List` checks at most 16 version-shaped candidates per base; it can omit a literal name that `WorkspaceExists` finds.
-- **Deletion:** Recover missing state if you can. Stop all writers to the workspace before either operation.
-  - `Delete` removes current state and resets the workspace marker. It does not scan history, but deleting a manifest also removes any history tags that point to the same digest.
-  - `DeleteWorkspace` also removes history and locks, even active locks, without checking who holds them. On GHCR, it may leave an empty `unlocked-*` marker because GHCR won't delete the last tagged version.
+- **Deletion:** Recover missing state if you can. Stop all writers to the workspace before either operation. Both return nil when the repository holds no state.
+  - Both operations read one inventory of every repository tag before deleting. A manifest is deleted by digest, so every tag sharing that digest goes with it: the operation refuses with `ErrForeignAlias`, before deleting anything, if any of those tags belongs to another workspace or is otherwise unrecognized.
+  - `Delete` removes current state and resets the workspace marker. It does not scan history, but deleting the state manifest also removes verified history tags of the same workspace that point to the same digest. It recognizes such a tag only when its pinned manifest verifies as history for that tag; `DeleteWorkspace` instead trusts the workspace's own reserved tag names. Both stay inside this workspace's namespace.
+  - `DeleteWorkspace` also removes history and locks of this workspace, even active locks, without checking who holds them. On GHCR, it may leave an empty `unlocked-*` marker because GHCR won't delete the last tagged version.
   - In the hashed layout, both operations validate and pin the workspace marker first and delete it last, so an earlier failure leaves evidence for recovery.
 
 ## Read-only state history
@@ -131,7 +133,8 @@ Missing versions wrap `ErrStateVersionNotFound`; incomplete history is a differe
 The history API reads logical versions, not OCI tags; it does not restore, delete individual versions, or collect garbage.
 
 - `MaxVersions <= 0` stops new history publication; existing history can remain readable.
-- A positive value publishes history and sets a best-effort retention target. Ambiguous, legacy, or unmarked entries can remain.
+- A positive value publishes history and sets a best-effort retention target. Retention spares a digest that any retained, legacy, unmarked, or foreign tag also references, so those entries can remain and the published count can exceed the target.
+- Versioned `Put` refuses to publish over an existing version tag whose manifest content is missing; the error names the tag so an operator can inspect or remove it.
 - **GHCR publishes history but never prunes it automatically.** `MaxVersions` does not bound history there; see the [retention investigation](docs/ghcr-retention-investigation.md).
 
 Retention runs in the background where supported. Stop issuing writes and call `Close()` before exit to wait for in-flight work.
@@ -152,9 +155,9 @@ Repoint consumers only after verification; retire the source separately. The cal
 
 Use `Purge` only on `ghcr.io`. Start with the default dry run (`Apply: false`), review the candidates, then stop writers before applying. Deletion needs package admin and a token with deletion access (`delete:packages` for a classic PAT); a state-write token alone isn't enough.
 
-- Candidates are untagged versions past `GracePeriod` (10 minutes by default; negative disables the window), or versions whose every tag is excess history. `KeepPerWorkspace: 0` inherits `MaxVersions`; a non-positive effective value leaves tagged history alone.
-- Purge keeps the last tagged version and rejects published locks, even stale ones. It rechecks current tag references before deleting and skips any digest with a live tag outside the candidate's tag set. This still does not fence writers.
-- After deleting, it verifies the surviving `state-*`, `wsmeta-*`, and `stver-*` manifests. Without a caller deadline, the default budgets are 10 minutes for scanning/deleting and another 10 for verification (`VerifyTimeout`). A caller deadline can bound both.
+- Candidates are untagged versions past `GracePeriod` (10 minutes by default; negative disables the window), or versions whose every live tag is excess history. The excess set comes from the repository's own `stver-*` tags, and a version is a candidate only when GitHub's version list and the live tags agree. Disagreements and tags outside the excess set are reported in `Skipped` and retried on a later run; the dry run reports the same candidates as an apply. `KeepPerWorkspace: 0` inherits `MaxVersions`; a non-positive effective value leaves tagged history alone.
+- Purge keeps the last tagged version and rejects published locks, even stale ones. It still does not fence writers.
+- Verification compares against the inventory captured before deleting: each surviving `state-*`, `wsmeta-*`, and `stver-*` tag must still resolve to the same digest and its manifest must be readable. Without a caller deadline, the default budgets are 10 minutes for scanning/deleting and another 10 for verification (`VerifyTimeout`). A caller deadline can bound both.
 - A `PurgeVerificationError` leaves confirmed deletions in `report.Deleted`. `Incomplete` means a timeout or cancellation interrupted verification, not that a manifest was found unreadable.
 
 ## Configuration and registry differences

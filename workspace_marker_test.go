@@ -359,6 +359,46 @@ func TestWorkspaceDeleteWorkspaceDefersMarkerAliasUntilFinalCleanup(t *testing.T
 	}
 }
 
+// TestDeleteWorkspaceForeignAliasFailsClosedBeforeAnyDelete — a foreign tag
+// (a user alias) shares the owned state digest: delete-by-digest would detach
+// it, so DeleteWorkspace must fail with ErrForeignAlias BEFORE the first
+// delete — state, marker, and the alias itself all survive.
+func TestDeleteWorkspaceForeignAliasFailsClosedBeforeAnyDelete(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeORASRepo()
+	track := &deleteTrackingRepo{delegatingRepo: delegatingRepo{inner: fake}}
+	c := newTestClient(&orasRepositoryClient{inner: track, repository: "example.com/test/repo"})
+	wc := newWorkspaceClient(c, "default")
+	if err := c.Put(ctx, "default", []byte("state")); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	stateDesc := mustResolve(ctx, t, fake, wc.stateTag)
+	markerDesc := mustResolve(ctx, t, fake, wc.markerTag)
+	if err := fake.Tag(ctx, stateDesc, "alias-foreign"); err != nil {
+		t.Fatalf("tag foreign alias: %v", err)
+	}
+
+	err := c.DeleteWorkspace(ctx, "default")
+	if !errors.Is(err, ErrForeignAlias) {
+		t.Fatalf("DeleteWorkspace = %v, want ErrForeignAlias", err)
+	}
+	if !strings.Contains(err.Error(), "alias-foreign") {
+		t.Errorf("error = %v, want it to name the offending tag", err)
+	}
+	if len(track.deleted) != 0 {
+		t.Fatalf("deleted digests = %v, want none before the failure", track.deleted)
+	}
+	if got, rerr := fake.Resolve(ctx, wc.stateTag); rerr != nil || got.Digest != stateDesc.Digest {
+		t.Errorf("state tag after refused DeleteWorkspace = (%v, %v), want intact", got.Digest, rerr)
+	}
+	if got, rerr := fake.Resolve(ctx, wc.markerTag); rerr != nil || got.Digest != markerDesc.Digest {
+		t.Errorf("marker after refused DeleteWorkspace = (%v, %v), want intact", got.Digest, rerr)
+	}
+	if got, rerr := fake.Resolve(ctx, "alias-foreign"); rerr != nil || got.Digest != stateDesc.Digest {
+		t.Errorf("foreign alias after refused DeleteWorkspace = (%v, %v), want intact", got.Digest, rerr)
+	}
+}
+
 func TestWorkspaceDeleteWorkspaceLegacyPreservesMarkerShapedTag(t *testing.T) {
 	ctx := context.Background()
 	fake := newFakeORASRepo()
@@ -646,6 +686,39 @@ func TestWorkspaceMarkerValidationErrors(t *testing.T) {
 				t.Fatal("malformed/foreign marker was deleted by tag name")
 			}
 		})
+	}
+}
+
+func TestDelete_MarkerDigestForeignAliasFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeORASRepo()
+	c := newTestClient(&orasRepositoryClient{inner: fake})
+	wc := newWorkspaceClient(c, "default")
+	if err := c.Put(ctx, "default", []byte("v1")); err != nil {
+		t.Fatalf("put: %v", err)
+	}
+	markerDesc, err := fake.Resolve(ctx, wc.markerTag)
+	if err != nil {
+		t.Fatalf("resolve marker: %v", err)
+	}
+	// A tag this workspace does not own shares the marker's digest: deleting
+	// the marker by digest would detach it.
+	if err := fake.Tag(ctx, markerDesc, "alias-foreign"); err != nil {
+		t.Fatalf("tag marker alias: %v", err)
+	}
+
+	if err := c.Delete(ctx, "default"); !errors.Is(err, ErrForeignAlias) {
+		t.Fatalf("Delete = %v, want ErrForeignAlias", err)
+	}
+	// The refusal is atomic: the state must not be deleted before the marker
+	// digest is validated.
+	if got, err := c.Get(ctx, "default"); err != nil || string(got) != "v1" {
+		t.Errorf("Get after refused Delete = (%q, %v), want %q", got, err, "v1")
+	}
+	for _, tag := range []string{wc.markerTag, "alias-foreign"} {
+		if _, err := fake.Resolve(ctx, tag); err != nil {
+			t.Errorf("tag %q removed by a refused Delete: %v", tag, err)
+		}
 	}
 }
 

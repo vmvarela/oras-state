@@ -161,6 +161,15 @@ func (e *LockError) Unwrap() error { return e.Err }
 // for the state tag refuse the write and ask for a fresh lock.
 var ErrMutableTagMoved = errors.New("mutable OCI tag moved or ambiguous")
 
+// ErrForeignAlias reports that a digest this operation was about to delete is
+// also referenced by at least one tag the operation is not authorized to
+// remove (another workspace's tags, user aliases, retained versions). OCI
+// delete-by-digest removes EVERY alias of the manifest, so destructive paths
+// fail closed before the first delete instead of silently detaching someone
+// else's tag. The error wraps the offending tag names; callers can separate
+// this from transient registry failures with errors.Is.
+var ErrForeignAlias = errors.New("manifest digest is aliased by a tag this operation may not remove")
+
 // PartialPublicationError reports a PARTIAL publication: the current-state
 // manifest (C) was published under StateTag during this Put — verified ours
 // at publication time — but the subsequent mutable tag of the same
@@ -199,7 +208,9 @@ type lockManifestData struct {
 	HolderID    string `json:"holder_id,omitempty"`
 }
 
-// digestGroup groups version tags by their underlying manifest digest.
+// digestGroup pins one manifest descriptor together with every inventory tag
+// that aliases it. Groups are the unit of deletion for digest-scoped
+// operations: deleting the descriptor removes all of its tags at once.
 type digestGroup struct {
 	desc ocispec.Descriptor
 	tags []string
@@ -507,10 +518,19 @@ func (wc *workspaceClient) put(ctx context.Context, state []byte) error {
 			return fmt.Errorf("state version %d exceeds the supported maximum of %d", nextVersion, maxStateVersion)
 		}
 		// Verify on use: an existing destination version tag must belong to
-		// this workspace before it is overwritten. Checked before publishing
-		// state; not atomic with the Tag below.
-		if _, _, err := wc.fetchManifestWithDesc(ctx, wc.versionTagFor(nextVersion)); err != nil && !isNotFound(err) {
-			return err
+		// this workspace before it is overwritten. A tag that resolves but
+		// whose manifest content is missing is OCCUPIED, not free —
+		// publishing over it would destroy the only record of that history.
+		// Only a genuinely absent tag (404 that is not missing content) is
+		// publishable; every other failure aborts before anything is
+		// written. Checked before publishing state; not atomic with the Tag
+		// below.
+		if _, _, err := wc.fetchManifestWithDesc(ctx, wc.versionTagFor(nextVersion)); err != nil {
+			if !isNotFound(err) || isMissingContent(err) {
+				return fmt.Errorf("version tag %q is not publishable; refusing to overwrite it: %w", wc.versionTagFor(nextVersion), err)
+			}
+			// A genuine 404 (tag absent, content not involved) is the only
+			// state that leaves the destination free.
 		}
 	}
 
@@ -758,15 +778,21 @@ func (wc *workspaceClient) resolveVerifiedMarker(ctx context.Context) (ocispec.D
 
 // Delete removes the state for the given stateID. Returns nil if no state exists.
 //
-// The state tag is resolved ONCE and the resulting descriptor is pinned for
-// the bounded delete retries: a transient delete failure followed by a
-// concurrent writer publishing under the same tag must never make a retry
-// delete the later writer's manifest.
+// The repository is inventoried ONCE (T₀) and the resulting descriptors are
+// pinned for the bounded delete retries: a transient delete failure followed by
+// a concurrent writer publishing under the same tag must never make a retry
+// delete the later writer's manifest. Before anything is deleted, every live
+// alias of the state digest in T₀ must be removable by this operation: the
+// state tag itself, the pinned marker when it shares that digest, an own
+// version tag whose pinned manifest is this workspace's verified history for
+// that tag, or a verified legacy state-<base>-vN history alias. Any other
+// alias fails closed with ErrForeignAlias, because delete-by-digest would
+// detach that tag too.
 //
 // Delete is also the explicit reset for marker-only state: the marker is
 // validated and pinned BEFORE any destructive work, the current state is
-// deleted first, and the marker last. Any earlier failure leaves the marker in
-// place so the reset can be retried.
+// deleted first, and the marker last (skipped when both share one digest).
+// Any earlier failure leaves the marker in place so the reset can be retried.
 func (c *Client) Delete(ctx context.Context, stateID string) error {
 	ctx, cancel := c.opContext(ctx)
 	defer cancel()
@@ -787,27 +813,144 @@ func (c *Client) Delete(ctx context.Context, stateID string) error {
 		}
 	}
 
-	desc, err := retryWithResult(ctx, func(ctx context.Context) (ocispec.Descriptor, error) {
-		return wc.client.repoClient.inner.Resolve(ctx, wc.stateTag)
-	})
+	// A missing repository holds no state to delete; a tag listed and then
+	// gone still fails closed inside the inventory.
+	inventory, err := c.inventoryCopyTags(ctx, true)
 	if err != nil {
-		if !isNotFound(err) {
-			return err
-		}
-		// No current state: continue to the marker cleanup below instead of
-		// returning early.
-	} else if err := retry(ctx, func(ctx context.Context) error {
-		return wc.delete(ctx, desc)
-	}); err != nil {
 		return err
 	}
 
-	if !markerFound {
+	stateDesc, hasState := inventory[wc.stateTag]
+	sameDigest := hasState && markerFound && stateDesc.Digest == markerDesc.Digest
+
+	// Validate every digest this call will delete BEFORE the first delete, so a
+	// refused Delete leaves state and marker intact and can be retried as-is.
+	if hasState {
+		check := func(tag string, desc ocispec.Descriptor) (bool, error) {
+			return wc.removableStateAlias(ctx, tag, desc, markerDesc, markerFound)
+		}
+		if err := wc.checkDigestAliases(inventory, stateDesc, fmt.Sprintf("state tag %q", wc.stateTag), check); err != nil {
+			return err
+		}
+	}
+	if markerFound && !sameDigest {
+		// The marker is deleted last and, like the state digest, only when
+		// every alias on its digest is the marker itself.
+		markerOnly := func(tag string, _ ocispec.Descriptor) (bool, error) {
+			return tag == wc.markerTag, nil
+		}
+		if err := wc.checkDigestAliases(inventory, markerDesc, fmt.Sprintf("workspace marker %q", wc.markerTag), markerOnly); err != nil {
+			return err
+		}
+	}
+
+	if hasState {
+		if err := retry(ctx, func(ctx context.Context) error {
+			return wc.delete(ctx, stateDesc)
+		}); err != nil {
+			return err
+		}
+	}
+
+	if !markerFound || sameDigest {
+		// Nothing to remove, or one digest carried both the state tag and the
+		// marker: the delete above already removed it.
 		return nil
 	}
 	return retry(ctx, func(ctx context.Context) error {
 		return wc.deleteDigestWithFallback(ctx, markerDesc, wc.markerTag)
 	})
+}
+
+// checkDigestAliases fails with ErrForeignAlias — before anything is deleted —
+// when T₀ shows a live alias of desc that removable rejects. Every alias is
+// decided from the pinned T₀ descriptor; a verification failure (missing
+// content, unreadable manifest) propagates instead of being guessed away.
+func (wc *workspaceClient) checkDigestAliases(inventory map[string]ocispec.Descriptor, desc ocispec.Descriptor, label string, removable func(tag string, desc ocispec.Descriptor) (bool, error)) error {
+	var foreign []string
+	for tag, alias := range inventory {
+		if alias.Digest != desc.Digest {
+			continue
+		}
+		ok, err := removable(tag, alias)
+		if err != nil {
+			return err
+		}
+		if !ok {
+			foreign = append(foreign, tag)
+		}
+	}
+	if len(foreign) == 0 {
+		return nil
+	}
+	slices.Sort(foreign)
+	return fmt.Errorf("%w: manifest %s (%s) is also tagged %s; refusing to delete it", ErrForeignAlias, desc.Digest, label, strings.Join(foreign, ", "))
+}
+
+// removableStateAlias reports whether the inventory alias tag of desc may be
+// removed together with the workspace's current state. Ownership is proven
+// from the pinned descriptor: the marker only when it was validated onto the
+// same digest, an own version tag only when its manifest is this workspace's
+// verified history for that version, and a legacy state-<base>-vN tag only
+// when its manifest proves workspace ownership (and, for Delete, version
+// agreement).
+func (wc *workspaceClient) removableStateAlias(ctx context.Context, tag string, desc, markerDesc ocispec.Descriptor, markerFound bool) (bool, error) {
+	switch {
+	case tag == wc.stateTag:
+		return true, nil
+	case tag == wc.markerTag:
+		return markerFound && markerDesc.Digest == desc.Digest, nil
+	case isVersionTagFor(tag, wc.versionTagBase):
+		_, version, _ := splitStateVersionTag(tag)
+		m, err := wc.fetchManifestByDesc(ctx, desc)
+		if err != nil {
+			return false, fmt.Errorf("verifying version alias %q of manifest %s: %w", tag, desc.Digest, err)
+		}
+		return isVerifiedHistoryManifest(&m, version), nil
+	}
+	if wc.client.config.WorkspaceLayout == WorkspaceLayoutLegacy {
+		return wc.legacyHistoryAlias(ctx, tag, desc, true)
+	}
+	return false, nil
+}
+
+// legacyHistoryAlias verifies a legacy state-<base>-vN alias from the PINNED
+// descriptor instead of re-resolving the mutable tag. Ownership is proven by
+// the manifest's workspace annotation; requireVersionMatch additionally
+// demands that any version annotations on the manifest agree with the tag —
+// Delete removes exactly one manifest and needs that agreement, while
+// DeleteWorkspace removes the whole workspace anyway.
+func (wc *workspaceClient) legacyHistoryAlias(ctx context.Context, tag string, desc ocispec.Descriptor, requireVersionMatch bool) (bool, error) {
+	prefix := wc.stateTag + stateVersionTagSeparator
+	if !strings.HasPrefix(tag, prefix) {
+		return false, nil
+	}
+	raw := strings.TrimPrefix(tag, prefix)
+	version, err := strconv.Atoi(raw)
+	if err != nil || version <= 0 || version > maxStateVersion || strconv.Itoa(version) != raw {
+		return false, nil
+	}
+	m, err := fetchDecodedManifest(ctx, wc.client.repoClient.inner, desc, tag)
+	if err != nil {
+		if isNotFound(err) && !isMissingContent(err) {
+			// The pinned content vanished between inventory and verification:
+			// it cannot be proven ours, so it is not removable.
+			return false, nil
+		}
+		return false, fmt.Errorf("verifying legacy history alias %q: %w", tag, err)
+	}
+	if m.Annotations[annotationWorkspace] != wc.stateID {
+		return false, nil
+	}
+	if requireVersionMatch {
+		if v, ok := m.Annotations[annotationStateVersion]; ok && v != raw {
+			return false, nil
+		}
+		if v, ok := m.Annotations[annotationStateHistory]; ok && v != raw {
+			return false, nil
+		}
+	}
+	return true, nil
 }
 
 func (wc *workspaceClient) delete(ctx context.Context, desc ocispec.Descriptor) error {
@@ -820,9 +963,14 @@ func (wc *workspaceClient) delete(ctx context.Context, desc ocispec.Descriptor) 
 // DeleteWorkspace removes state, locks, unlocked markers, retained state
 // versions, and the workspace marker for one logical workspace. It is the
 // operation backend adapters should use when implementing workspace deletion.
-// The marker is validated and pinned first and deleted last: any earlier
-// failure retains the witness so the cleanup can be retried. Owned tags that
-// alias the pinned marker digest are deferred to that final deletion. Marker
+// The repository is inventoried ONCE (T₀) and grouped by digest; the marker is
+// validated and pinned first and deleted last: any earlier failure retains the
+// witness so the cleanup can be retried. A digest that carries at least one
+// owned tag must carry ONLY owned-or-marker tags in T₀ — any other alias fails
+// closed with ErrForeignAlias before the first delete, because delete-by-digest
+// would detach it too. Each deletable group is removed exactly once through
+// deleteDigestWithFallback with one of its owned tags as the fallback (GHCR
+// anchor preservation); the marker digest is always the final deletion. Marker
 // handling is absent in the legacy layout.
 func (c *Client) DeleteWorkspace(ctx context.Context, stateID string) error {
 	ctx, cancel := c.opContext(ctx)
@@ -830,8 +978,7 @@ func (c *Client) DeleteWorkspace(ctx context.Context, stateID string) error {
 
 	wc := newWorkspaceClient(c, stateID)
 	wc.ghcrCache = &ghcrVersionCache{}
-	obs, err := wc.checkWorkspace(ctx)
-	if err != nil {
+	if _, err := wc.checkWorkspace(ctx); err != nil {
 		return err
 	}
 
@@ -840,88 +987,154 @@ func (c *Client) DeleteWorkspace(ctx context.Context, stateID string) error {
 		markerFound bool
 	)
 	if c.config.WorkspaceLayout != WorkspaceLayoutLegacy {
+		var err error
 		markerDesc, markerFound, err = wc.resolveVerifiedMarker(ctx)
 		if err != nil {
 			return err
 		}
 	}
 
-	tags := obs.reservedTags
-	if !obs.tagsListed {
-		tags, err = listRepoTags(ctx, c.repoClient.inner)
-		if err != nil && !isNotFound(err) {
-			return err
-		}
+	// T₀: the one inventory this operation works from. It is deliberately
+	// never refreshed mid-operation: an unlock anchor republished by the GHCR
+	// fallback below is not part of T₀ by construction and must not be
+	// re-classified while the deletion runs.
+	inventory, err := c.inventoryCopyTags(ctx, true)
+	if err != nil {
+		return err
 	}
-
-	sawMarkerTag := false
-	for _, tag := range tags {
-		if c.config.WorkspaceLayout != WorkspaceLayoutLegacy && tag == wc.markerTag {
-			// Deleted last, from the pinned descriptor, never by tag name.
-			sawMarkerTag = true
-			continue
-		}
-		owned := tag == wc.stateTag || tag == wc.lockTag || tag == wc.unlockedTag ||
-			isVersionTagFor(tag, wc.versionTagBase)
-
-		// Legacy implementations before the stver-* layout stored history as
-		// state-<workspace>-v<N>. Those tags are ambiguous with valid
-		// workspace names, so only delete them after manifest ownership
-		// verification.
-		if !owned && c.config.WorkspaceLayout == WorkspaceLayoutLegacy &&
-			strings.HasPrefix(tag, wc.stateTag+stateVersionTagSeparator) {
-			manifest, _, fetchErr := resolveAndFetchManifest(ctx, c.repoClient.inner, tag)
-			if isNotFound(fetchErr) && !isMissingContent(fetchErr) {
-				continue
-			}
-			if fetchErr != nil {
-				return fetchErr
-			}
-			owned = manifest.Annotations[annotationWorkspace] == stateID
-		}
-		if !owned {
-			continue
-		}
-
-		desc, resolveErr := retryWithResult(ctx, func(ctx context.Context) (ocispec.Descriptor, error) {
-			return c.repoClient.inner.Resolve(ctx, tag)
-		})
-		if isNotFound(resolveErr) {
-			continue
-		}
-		if resolveErr != nil {
-			return resolveErr
-		}
-		if markerFound && desc.Digest == markerDesc.Digest {
-			// An owned alias shares the pinned witness digest: deleting it now
-			// would remove the marker early. Defer it to the final cleanup.
-			continue
-		}
-		if err := retry(ctx, func(ctx context.Context) error {
-			return wc.deleteDigestWithFallback(ctx, desc, tag)
-		}); err != nil {
-			return err
-		}
-	}
-	if c.config.WorkspaceLayout != WorkspaceLayoutLegacy {
-		if !markerFound && sawMarkerTag {
-			// The marker appeared after the preflight (a concurrent Put):
-			// validate and pin it now so it is still deleted last, never by
-			// tag name.
+	if c.config.WorkspaceLayout != WorkspaceLayoutLegacy && !markerFound {
+		// The marker may have landed between the preflight resolve and the
+		// inventory (a concurrent first Put): validate and pin it now — still
+		// before any delete — so it is removed last from the pinned
+		// descriptor, never by tag name.
+		if _, ok := inventory[wc.markerTag]; ok {
 			markerDesc, markerFound, err = wc.resolveVerifiedMarker(ctx)
 			if err != nil {
 				return err
 			}
 		}
-		if markerFound {
-			if err := retry(ctx, func(ctx context.Context) error {
-				return wc.deleteDigestWithFallback(ctx, markerDesc, wc.markerTag)
-			}); err != nil {
+	}
+
+	groups := groupInventoryTags(inventory)
+
+	// Validation pass over ALL groups before the first delete: classify every
+	// digest that carries an owned tag and collect foreign aliases across the
+	// whole repository, so a single foreign tag anywhere aborts with nothing
+	// deleted.
+	type plannedDelete struct {
+		desc     ocispec.Descriptor
+		fallback string
+	}
+	var (
+		plan    []plannedDelete
+		foreign []string
+	)
+	for _, key := range slices.Sorted(maps.Keys(groups)) {
+		g := groups[key]
+		isMarkerGroup := markerFound && g.desc.Digest == markerDesc.Digest
+		owned := make([]string, 0, len(g.tags))
+		var notOwned []string
+		for _, tag := range g.tags {
+			isOwned, err := wc.ownedWorkspaceTag(ctx, tag, g.desc)
+			if err != nil {
 				return err
 			}
+			if isOwned {
+				owned = append(owned, tag)
+			} else {
+				notOwned = append(notOwned, tag)
+			}
+		}
+		if len(owned) == 0 && !isMarkerGroup {
+			// Not this workspace's business: no owned tag points here.
+			continue
+		}
+		// Delete-by-digest detaches every alias, so each one must be ours.
+		foreign = append(foreign, notOwned...)
+		if isMarkerGroup {
+			// Checked above for foreign aliases, removed last below.
+			continue
+		}
+		plan = append(plan, plannedDelete{desc: g.desc, fallback: preferredDeletionTag(wc, owned)})
+	}
+	if len(foreign) > 0 {
+		slices.Sort(foreign)
+		return fmt.Errorf("%w: tags %s alias manifests this operation cannot remove exclusively; nothing was deleted", ErrForeignAlias, strings.Join(foreign, ", "))
+	}
+
+	// Deterministic order that mirrors the historical sorted-tag walk: groups
+	// are keyed by their fallback tag, and the marker digest is always last.
+	slices.SortFunc(plan, func(a, b plannedDelete) int { return strings.Compare(a.fallback, b.fallback) })
+	for _, d := range plan {
+		if err := retry(ctx, func(ctx context.Context) error {
+			return wc.deleteDigestWithFallback(ctx, d.desc, d.fallback)
+		}); err != nil {
+			return err
+		}
+	}
+	if markerFound {
+		if err := retry(ctx, func(ctx context.Context) error {
+			return wc.deleteDigestWithFallback(ctx, markerDesc, wc.markerTag)
+		}); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// ownedWorkspaceTag reports whether tag — resolved in T₀ to desc — is this
+// workspace's to remove during DeleteWorkspace: a provider-owned mutable tag,
+// an own stver-* version tag, or a legacy state-<base>-vN history tag proven
+// from the pinned descriptor.
+func (wc *workspaceClient) ownedWorkspaceTag(ctx context.Context, tag string, desc ocispec.Descriptor) (bool, error) {
+	switch {
+	case tag == wc.stateTag, tag == wc.lockTag, tag == wc.unlockedTag:
+		return true, nil
+	case tag == wc.markerTag:
+		// The marker only exists in the hashed layout; in legacy a literal
+		// wsmeta-* tag is unrelated namespace.
+		return wc.client.config.WorkspaceLayout != WorkspaceLayoutLegacy, nil
+	case isVersionTagFor(tag, wc.versionTagBase):
+		return true, nil
+	}
+	if wc.client.config.WorkspaceLayout == WorkspaceLayoutLegacy {
+		return wc.legacyHistoryAlias(ctx, tag, desc, false)
+	}
+	return false, nil
+}
+
+// preferredDeletionTag picks the fallback tag for one digest deletion: a
+// provider-owned mutable tag in fixed preference order (state first, matching
+// the historical per-tag delete order), falling back to the group's first
+// sorted owned tag.
+//
+// DeleteWorkspace deletes groups in ascending fallback-tag order and the
+// marker digest is never in the plan, so the state group (fallback state-*)
+// always goes before the marker. The prefixes make that ordering structural:
+// "state-" < "stver-" < "locked-" < "unlocked-" < "wsmeta-".
+func preferredDeletionTag(wc *workspaceClient, owned []string) string {
+	for _, pref := range []string{wc.stateTag, wc.lockTag, wc.unlockedTag} {
+		if slices.Contains(owned, pref) {
+			return pref
+		}
+	}
+	return owned[0]
+}
+
+// groupInventoryTags groups an inventory's tags by manifest digest, pinning
+// each group to one inventoried descriptor (the first tag in sorted order).
+// Tags within a group are sorted so every consumer sees a deterministic order.
+func groupInventoryTags(inventory map[string]ocispec.Descriptor) map[string]*digestGroup {
+	byDigest := make(map[string][]string, len(inventory))
+	for tag, desc := range inventory {
+		byDigest[desc.Digest.String()] = append(byDigest[desc.Digest.String()], tag)
+	}
+	groups := make(map[string]*digestGroup, len(byDigest))
+	for key, tags := range byDigest {
+		slices.Sort(tags)
+		groups[key] = &digestGroup{desc: inventory[tags[0]], tags: tags}
+	}
+	return groups
 }
 
 // effectiveLockStabilityDelay returns the configured stability wait, falling
@@ -1679,20 +1892,22 @@ func (wc *workspaceClient) extractVersions(tags []string) []int {
 //	exact verified history manifests. The current manifest (current.Digest)
 //	is never deleted.
 //
-// Deletion safety: a digest group is deleted only when (a) every alias tag
-// in the group is being retired — a group shared with a retained tag is
-// preserved, because OCI delete-by-digest removes ALL aliases to the exact
-// manifest (the spec does not promise shared blob GC semantics) — and (b)
-// the manifest fetched BY THE GROUPED DESCRIPTOR is an exact verified
-// history manifest whose marker/version agrees with EVERY version tag in
-// the group (workspace ownership is enforced by the fetch; any logically
-// incompatible alias preserves the whole group). Unmarked or unrecognized
-// manifests — legacy writers, foreign formats — are preserved. The grouped
-// descriptor is what gets deleted and no mutable tag is ever resolved
-// again after grouping: a re-resolve could return a different manifest and
-// delete the wrong one. No retagging exists in this protocol: current and
-// history manifests have distinct digests, so retiring history never
-// detaches the current tag.
+// Deletion safety: the repository is inventoried ONCE (T₀) and grouped by
+// digest. A group is a candidate only when it carries at least one retired
+// stver-* tag AND every tag in T₀ that aliases its digest is also in the
+// retire set — any other alias (foreign workspace, user alias, retained
+// version) preserves the whole group, because OCI delete-by-digest removes
+// ALL aliases to the exact manifest (the spec does not promise shared blob
+// GC semantics). The manifest fetched BY THE GROUPED DESCRIPTOR must then be
+// an exact verified history manifest for EVERY version tag in the group
+// (workspace ownership is enforced by the fetch; any logically incompatible
+// alias preserves the whole group). Unmarked or unrecognized manifests —
+// legacy writers, foreign formats — are preserved. The grouped descriptor is
+// what gets deleted and no mutable tag is ever resolved again after
+// inventory: a re-resolve could return a different manifest and delete the
+// wrong one. No retagging exists in this protocol: current and history
+// manifests have distinct digests, so retiring history never detaches the
+// current tag. Failures other than 404 propagate with tag context.
 // Bounding function: len(groups) - index of processed group.
 func (wc *workspaceClient) enforceVersionRetention(ctx context.Context, current ocispec.Descriptor, versions []int) error {
 	if wc.client.config.MaxVersions <= 0 || len(versions) <= wc.client.config.MaxVersions {
@@ -1700,38 +1915,42 @@ func (wc *workspaceClient) enforceVersionRetention(ctx context.Context, current 
 	}
 
 	slices.Sort(versions)
-	toDeleteCount := len(versions) - wc.client.config.MaxVersions
-	deleteVersions := versions[:toDeleteCount]
-	keepVersions := versions[toDeleteCount:]
-
-	deleteTagSet := make(map[string]struct{}, len(deleteVersions))
-	keepTagSet := make(map[string]struct{}, len(keepVersions))
-	for _, v := range deleteVersions {
-		deleteTagSet[wc.versionTagFor(v)] = struct{}{}
-	}
-	for _, v := range keepVersions {
-		keepTagSet[wc.versionTagFor(v)] = struct{}{}
+	retire := versions[:len(versions)-wc.client.config.MaxVersions]
+	retired := make(map[string]struct{}, len(retire))
+	for _, v := range retire {
+		retired[wc.versionTagFor(v)] = struct{}{}
 	}
 
-	groups, err := wc.groupVersionsByDigest(ctx, versions, current.Digest.String())
+	inventory, err := wc.client.inventoryCopyTags(ctx, false)
 	if err != nil {
 		return err
 	}
 
-	for _, g := range groups {
-		tagsToDelete, tagsToKeep := classifyTags(g.tags, deleteTagSet, keepTagSet)
-		if len(tagsToDelete) == 0 {
+	groups := groupInventoryTags(inventory)
+	for _, key := range slices.Sorted(maps.Keys(groups)) {
+		g := groups[key]
+		hasRetired, preserved := false, false
+		for _, tag := range g.tags {
+			if _, ok := retired[tag]; ok {
+				hasRetired = true
+			} else {
+				preserved = true
+			}
+		}
+		if !hasRetired || preserved {
+			// No retired alias here, or the digest is shared with a tag that
+			// is NOT being retired: preserve the whole group.
 			continue
 		}
-		if len(tagsToKeep) > 0 {
-			// Ambiguous alias group: the digest is shared with a retained
-			// tag; deleting it would remove the retained alias too.
+		if g.desc.Digest == current.Digest {
+			// The current manifest is never a deletion candidate, even when a
+			// retired version tag somehow aliases it.
 			continue
 		}
 
 		// Final validation fetches the EXACT grouped descriptor — it never
 		// re-resolves a mutable version tag, which may have moved since
-		// grouping and must never become a deletion target.
+		// inventory and must never become a deletion target.
 		fm, err := retryWithResult(ctx, func(ctx context.Context) (ocispec.Manifest, error) {
 			return wc.fetchManifestByDesc(ctx, g.desc)
 		})
@@ -1740,14 +1959,16 @@ func (wc *workspaceClient) enforceVersionRetention(ctx context.Context, current 
 			continue
 		}
 		if err != nil {
-			return err
+			return fmt.Errorf("verifying version group %s (tags %s): %w", key, strings.Join(g.tags, ", "), err)
 		}
 		if !isVerifiedHistoryGroup(&fm, g.tags) {
 			continue
 		}
 
 		if err := retry(ctx, func(ctx context.Context) error {
-			return wc.deleteDigestWithFallback(ctx, g.desc, tagsToDelete[0])
+			// Every tag in the group is a retired version tag (checked
+			// above), so g.tags[0] is an owned fallback tag.
+			return wc.deleteDigestWithFallback(ctx, g.desc, g.tags[0])
 		}); err != nil {
 			return err
 		}
@@ -1797,66 +2018,6 @@ func isVerifiedHistoryManifest(m *ocispec.Manifest, version int) bool {
 		}
 	}
 	return true
-}
-
-func (wc *workspaceClient) groupVersionsByDigest(ctx context.Context, versions []int, currentDigest string) (map[string]*digestGroup, error) {
-	var mu sync.Mutex
-	groups := make(map[string]*digestGroup)
-
-	g, ctx := errgroup.WithContext(ctx)
-	g.SetLimit(10)
-
-	for _, v := range versions {
-		tag := wc.versionTagFor(v)
-		g.Go(func() error {
-			desc, err := retryWithResult(ctx, func(ctx context.Context) (ocispec.Descriptor, error) {
-				return wc.client.repoClient.inner.Resolve(ctx, tag)
-			})
-			if err != nil {
-				if isNotFound(err) {
-					// A concurrent retention (or unlock) may have deleted
-					// this tag between the Tags listing and this Resolve:
-					// nothing left to group, skip it. Any other failure —
-					// auth, network, 5xx — must propagate with tag context
-					// or retention would silently stay incomplete.
-					return nil
-				}
-				// Propagate with tag context: a failed Resolve silently
-				// skipped would leave that version's tags undeletable and
-				// retention perpetually incomplete. The current digest skip
-				// below is unaffected.
-				return fmt.Errorf("resolving %q: %w", tag, err)
-			}
-			if desc.Digest.String() == currentDigest {
-				return nil
-			}
-			key := desc.Digest.String()
-			mu.Lock()
-			if grp, ok := groups[key]; ok {
-				grp.tags = append(grp.tags, tag)
-			} else {
-				groups[key] = &digestGroup{desc: desc, tags: []string{tag}}
-			}
-			mu.Unlock()
-			return nil
-		})
-	}
-
-	if err := g.Wait(); err != nil {
-		return nil, err
-	}
-	return groups, nil
-}
-
-func classifyTags(tags []string, deleteSet, keepSet map[string]struct{}) (toDelete, toKeep []string) {
-	for _, tag := range tags {
-		if _, ok := deleteSet[tag]; ok {
-			toDelete = append(toDelete, tag)
-		} else if _, ok := keepSet[tag]; ok {
-			toKeep = append(toKeep, tag)
-		}
-	}
-	return
 }
 
 // ghcrRegistry reports whether the configured registry is ghcr.io. Automatic
