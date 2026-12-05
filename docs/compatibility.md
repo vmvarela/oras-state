@@ -27,6 +27,7 @@ The mandatory CI target. Tests run PlainHTTP without authentication, using eithe
 ### GitHub Container Registry (ghcr.io)
 
 - Manifest `DELETE` is not supported (HTTP 405). Explicit `Delete`/`DeleteWorkspace` fall back to the GitHub Packages API; `Unlock` retags the lock tag to an `unlocked-` marker instead.
+- The opt-in suite exercises `Delete` (405, then the Packages API) and `Unlock` (retag to the `unlocked-*` marker) live. `DeleteWorkspace` and `Purge` are covered only by unit tests against a simulated Packages API ([#60](https://github.com/vmvarela/oras-state/issues/60)).
 - Automatic pruning is skipped entirely on `ghcr.io` — `Put` issues no delete at all — so `MaxVersions` does not bound history there and it can grow without limit. Explicit deletes still work through the Packages API fallback.
 - Deleting the last tagged version of a package can be rejected by GHCR; the integration tests keep an anchor fixture for this reason.
 - Publication uses a classic PAT with `write:packages` and package write access, or the workflow `GITHUB_TOKEN` with `packages: write`. Deletion requires additional access; see the [GHCR retention investigation](ghcr-retention-investigation.md#permissions-writing-is-not-deletion).
