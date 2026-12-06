@@ -65,6 +65,8 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Verify
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
         run: |
           go test -race -count=1 -timeout 10m ./...
           go vet ./...

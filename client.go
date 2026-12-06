@@ -621,7 +621,9 @@ func (wc *workspaceClient) put(ctx context.Context, state []byte) error {
 	// semaphore acquire: adding after the select leaves a window where
 	// WaitForRetention can observe a zero counter and return while a
 	// goroutine is about to be spawned.
+	wc.client.retentionMu.Lock()
 	wc.client.retentionWg.Add(1)
+	wc.client.retentionMu.Unlock()
 	select {
 	case sem <- struct{}{}:
 		go func() { // #nosec G118 -- intentionally continues after the caller's context is cancelled, with a 30s timeout
@@ -643,7 +645,8 @@ func (wc *workspaceClient) put(ctx context.Context, state []byte) error {
 		}()
 	default:
 		wc.client.retentionWg.Done()
-		slog.Debug("async retention skipped: too many pending cleanups")
+		slog.Warn("async retention skipped: too many cleanups in flight; history retention was not enforced for this write",
+			"workspace", wc.stateID, "tag", wc.stateTag)
 	}
 
 	return nil
@@ -1184,8 +1187,10 @@ func (wc *workspaceClient) lock(ctx context.Context, info *LockInfo) (string, er
 
 	var currentGen *lockManifestData
 	lockM, lockDesc, err := wc.fetchManifestWithDesc(ctx, wc.lockTag)
-	if err != nil && !isNotFound(err) {
-		return "", fmt.Errorf("failed to read current lock state: %w", err)
+	if err != nil {
+		if !isNotFound(err) || isMissingContent(err) {
+			return "", fmt.Errorf("failed to read current lock state: %w", err)
+		}
 	}
 	if err == nil {
 		currentGen, err = parseLockManifestData(&lockM)
@@ -1372,7 +1377,7 @@ func (c *Client) VerifyLock(ctx context.Context, stateID, lockID string) error {
 func (wc *workspaceClient) verifyLock(ctx context.Context, lockID string) error {
 	fm, _, err := wc.fetchManifestWithDesc(ctx, wc.lockTag)
 	if err != nil {
-		if isNotFound(err) {
+		if isNotFound(err) && !isMissingContent(err) {
 			return fmt.Errorf("lock for %q no longer exists", wc.lockTag)
 		}
 		return fmt.Errorf("failed to verify lock: %w", err)
@@ -1590,7 +1595,7 @@ func (wc *workspaceClient) unlock(ctx context.Context, id string) error {
 	}
 	fm, desc, err := wc.fetchManifestWithDesc(ctx, wc.lockTag)
 	if err != nil {
-		if isNotFound(err) {
+		if isNotFound(err) && !isMissingContent(err) {
 			return nil
 		}
 		return err
@@ -1692,14 +1697,23 @@ func (c *Client) hashedWorkspaceExists(ctx context.Context, stateID string) (boo
 // It is safe to call multiple times. Consumers should prefer Close over
 // depending on retention implementation details.
 func (c *Client) Close() error {
-	c.retentionWg.Wait()
+	c.waitRetention()
 	return nil
+}
+
+// waitRetention waits for in-flight retention with the spawn mutex held, so a
+// concurrent Put either registers before the wait or after it returns; it never
+// Adds while Wait is running.
+func (c *Client) waitRetention() {
+	c.retentionMu.Lock()
+	defer c.retentionMu.Unlock()
+	c.retentionWg.Wait()
 }
 
 // WaitForRetention blocks until all in-flight async retention goroutines complete.
 // Deprecated: use Close for lifecycle management. Kept for compatibility and tests.
 func (c *Client) WaitForRetention() {
-	c.retentionWg.Wait()
+	c.waitRetention()
 }
 
 // ─── workspaceClient helpers ──────────────────────────────────────────────────
@@ -2078,10 +2092,27 @@ func (wc *workspaceClient) deleteDigestWithFallback(ctx context.Context, desc oc
 	if errors.Is(ghErr, errNotGHCR) {
 		return fmt.Errorf("registry does not support manifest deletion (HTTP 405) and no alternative deletion method is available for %q", fallbackTag)
 	}
+	if isGHCRDeleteAlreadyGone(ghErr) {
+		// The OCI path treats a 404 as "already deleted"; the Packages API
+		// reports the same condition with this status. Any other 404 (such as
+		// "list package versions") means the wrong endpoint or owner and stays
+		// an error.
+		return nil
+	}
 	if ghErr != nil {
 		return fmt.Errorf("registry does not support manifest deletion and GHCR API fallback failed for %q: %w", fallbackTag, ghErr)
 	}
 	return nil
+}
+
+// isGHCRDeleteAlreadyGone reports whether the Packages API answered that the
+// version tagged with the pinned digest no longer exists. Only that exact 404
+// proves the delete's intent is already satisfied; a 404 from listing package
+// versions means the endpoint or owner is wrong and must stay an error.
+func isGHCRDeleteAlreadyGone(err error) bool {
+	var e httpStatusErr
+	return errors.As(err, &e) && e.code == http.StatusNotFound &&
+		e.op == "no package version matching tag and digest"
 }
 
 func (wc *workspaceClient) isLockStale(data *lockManifestData) bool {

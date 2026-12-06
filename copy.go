@@ -9,12 +9,14 @@ import (
 	"maps"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/opencontainers/go-digest"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	oras "github.com/oras-project/oras-go/v3"
 	"github.com/oras-project/oras-go/v3/content"
 	orasProperties "github.com/oras-project/oras-go/v3/registry/remote/properties"
+	"golang.org/x/sync/errgroup"
 )
 
 // ArtifactKind classifies a tagged artifact in a copy plan.
@@ -311,9 +313,11 @@ func (c *Client) CopyTo(ctx context.Context, dst *Client, plan *CopyPlan) (*Copy
 	// Final destination inventory: require the destination tag set to be
 	// exactly the planned set with the planned digests, then walk every planned
 	// graph. Skipped tombstones are not expected in the destination, so their
-	// presence is refused. This is still not CAS: a change after this inventory
-	// is undetected.
-	finalDst, err := dst.inventoryCopyTags(ctx, false)
+	// presence is refused. allowMissing lets an empty plan finish without a
+	// destination that was never created; compareCopyDestination below still
+	// fails if a planned tag is absent. This is still not CAS: a change after
+	// this inventory is undetected.
+	finalDst, err := dst.inventoryCopyTags(ctx, true)
 	if err != nil {
 		return report, fmt.Errorf("re-inspecting copy destination: %w", err)
 	}
@@ -400,22 +404,34 @@ func (c *Client) listCopyTags(ctx context.Context, allowMissing bool) ([]string,
 // that was listed but no longer resolves moved during inventory; fail closed
 // instead of treating it as absent. A tag whose content is missing still
 // resolves and is pinned (graph verification will fail if its content is
-// needed).
+// needed). Resolutions run in parallel, bounded at 10; the first failure
+// abandons the whole inventory.
 func (c *Client) inventoryCopyTags(ctx context.Context, allowMissing bool) (map[string]ocispec.Descriptor, error) {
 	tags, err := c.listCopyTags(ctx, allowMissing)
 	if err != nil {
 		return nil, err
 	}
 	inventory := make(map[string]ocispec.Descriptor, len(tags))
+	var mu sync.Mutex
+	group, groupCtx := errgroup.WithContext(ctx)
+	group.SetLimit(10)
 	for _, tag := range tags {
-		desc, err := resolveCopyTag(ctx, c.repoClient.inner, tag)
-		if isNotFound(err) {
-			return nil, fmt.Errorf("tag %q disappeared while inventorying; refusing to continue", tag)
-		}
-		if err != nil {
-			return nil, fmt.Errorf("resolving tag %q: %w", tag, err)
-		}
-		inventory[tag] = desc
+		group.Go(func() error {
+			desc, err := resolveCopyTag(groupCtx, c.repoClient.inner, tag)
+			if isNotFound(err) {
+				return fmt.Errorf("tag %q disappeared while inventorying; refusing to continue", tag)
+			}
+			if err != nil {
+				return fmt.Errorf("resolving tag %q: %w", tag, err)
+			}
+			mu.Lock()
+			inventory[tag] = desc
+			mu.Unlock()
+			return nil
+		})
+	}
+	if err := group.Wait(); err != nil {
+		return nil, err
 	}
 	return inventory, nil
 }

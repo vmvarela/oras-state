@@ -62,6 +62,7 @@ func newPurgeClient(t *testing.T, repo orasRepository, maxVersions int, handler 
 		repository:   "ghcr.io/myorg/myrepo",
 		credentialFn: resolveCredentials("ghcr.io", Config{Token: "tok"}),
 		httpClient:   &http.Client{Transport: handler},
+		githubAPI:    &http.Client{Transport: handler},
 	})
 	c.config.MaxVersions = maxVersions
 	return c
@@ -809,5 +810,143 @@ func TestPurge_VerificationDetectsProtectedTagChange(t *testing.T) {
 				t.Errorf("report.Deleted = %+v, want the confirmed version 7", report.Deleted)
 			}
 		})
+	}
+}
+
+// purgeFillerVersions builds n untagged versions young enough to stay inside
+// the grace window. They only pad pages; they must never become candidates.
+func purgeFillerVersions(startID int64, n int) []githubPackageVersion {
+	out := make([]githubPackageVersion, n)
+	for i := range out {
+		id := startID + int64(i)
+		out[i] = purgeVersion(id, fmt.Sprintf("sha256:%064x", id), nil, 10*time.Second)
+	}
+	return out
+}
+
+// TestPurge_VersionPagerFollowsPages serves two full pages plus a short page:
+// the listing must collect all 230 versions, and Purge's excess selection must
+// see the tagged version that only exists on the last page.
+func TestPurge_VersionPagerFollowsPages(t *testing.T) {
+	repo := newFakeORASRepo()
+	id := testWorkspaceTag(t, "default")
+	seedManifest(t, repo, "state-"+id)
+	seedManifest(t, repo, "wsmeta-"+id)
+
+	var tagged []githubPackageVersion
+	for i := 1; i <= 5; i++ {
+		tag := fmt.Sprintf("stver-%s-v%d", id, i)
+		d := seedManifest(t, repo, tag)
+		tagged = append(tagged, purgeVersion(int64(i), d.Digest.String(), []string{tag}, time.Hour))
+	}
+
+	// Page 1: excess v1, v2 plus retained v4, v5 (96 fillers → 100 entries).
+	// Page 2: fillers only (100). Page 3: excess v3 and 29 fillers (short).
+	page1 := append(purgeFillerVersions(10000, 96), tagged[0], tagged[1], tagged[3], tagged[4])
+	page2 := purgeFillerVersions(10100, 100)
+	page3 := append(purgeFillerVersions(10200, 29), tagged[2])
+	bodies := map[string]string{
+		"1": purgeVersionsBody(page1),
+		"2": purgeVersionsBody(page2),
+		"3": purgeVersionsBody(page3),
+	}
+
+	var pagesSeen []string
+	handler := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		page := r.URL.Query().Get("page")
+		pagesSeen = append(pagesSeen, page)
+		body, ok := bodies[page]
+		if !ok {
+			return fakeGitHubResponse(http.StatusNotFound, `{"message":"unexpected page"}`), nil
+		}
+		return fakeGitHubResponse(http.StatusOK, body), nil
+	})
+
+	versions, endpoint, err := listAllGitHubPackageVersions(context.Background(),
+		&http.Client{Transport: handler}, githubAPIBaseURL, "myorg", "myrepo", "tok")
+	if err != nil {
+		t.Fatalf("listAllGitHubPackageVersions: %v", err)
+	}
+	if len(versions) != 230 {
+		t.Errorf("collected %d versions, want 230 (100 + 100 + 30)", len(versions))
+	}
+	if !strings.HasSuffix(endpoint, "/orgs/myorg/packages/container/myrepo") {
+		t.Errorf("endpoint = %q, want the organisation endpoint", endpoint)
+	}
+	wantPages := []string{"1", "2", "3"}
+	if !reflect.DeepEqual(pagesSeen, wantPages) {
+		t.Errorf("pages requested = %v, want %v", pagesSeen, wantPages)
+	}
+
+	// Excess selection over the collected list: keep=2 of v1..v5 leaves
+	// v1, v2 and v3 (the last only present because page 3 was followed).
+	pagesSeen = nil
+	c := newPurgeClient(t, repo, 2, handler)
+	report, err := c.Purge(context.Background(), PurgeOptions{})
+	if err != nil {
+		t.Fatalf("purge: %v", err)
+	}
+	if !reflect.DeepEqual(pagesSeen, wantPages) {
+		t.Errorf("Purge pages requested = %v, want %v", pagesSeen, wantPages)
+	}
+	got := make([]int64, 0, len(report.Candidates))
+	for _, cand := range report.Candidates {
+		got = append(got, cand.VersionID)
+	}
+	if want := []int64{1, 2, 3}; !reflect.DeepEqual(got, want) {
+		t.Errorf("candidate IDs = %v, want %v (the excess set)", got, want)
+	}
+}
+
+// TestPurge_VersionPagerErrors surfaces a 500 on page 2 instead of silently
+// returning the pages collected so far.
+func TestPurge_VersionPagerErrors(t *testing.T) {
+	handler := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Query().Get("page") == "2" {
+			return fakeGitHubResponse(http.StatusInternalServerError, `{"message":"boom"}`), nil
+		}
+		// Page 1 is full, so the pager advances to page 2.
+		return fakeGitHubResponse(http.StatusOK, purgeVersionsBody(purgeFillerVersions(10000, githubVersionsPerPage))), nil
+	})
+
+	_, _, err := listAllGitHubPackageVersions(context.Background(),
+		&http.Client{Transport: handler}, githubAPIBaseURL, "myorg", "myrepo", "tok")
+	if err == nil {
+		t.Fatal("expected the page-2 500 to surface, got nil")
+	}
+	if !isHTTPStatus(err, http.StatusInternalServerError) {
+		t.Errorf("err = %v, want the HTTP 500", err)
+	}
+}
+
+// TestPurge_VersionPagerStopsAtCap serves full pages forever and expects the
+// page-cap error instead of an unbounded loop, bounded by a context timeout
+// in case the cap ever regresses.
+func TestPurge_VersionPagerStopsAtCap(t *testing.T) {
+	body := purgeVersionsBody(purgeFillerVersions(10000, githubVersionsPerPage))
+	var calls int
+	handler := roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if err := r.Context().Err(); err != nil {
+			return nil, err
+		}
+		calls++
+		return fakeGitHubResponse(http.StatusOK, body), nil // always a full page
+	})
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	_, _, err := listAllGitHubPackageVersions(ctx, &http.Client{Transport: handler},
+		githubAPIBaseURL, "myorg", "myrepo", "tok")
+	if err == nil {
+		t.Fatal("expected the page-cap error, got nil")
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("listing ran to the context timeout: the page cap did not stop it (%v)", err)
+	}
+	if !strings.Contains(err.Error(), "page cap") {
+		t.Fatalf("err = %v, want the page-cap error", err)
+	}
+	if calls > maxGitHubVersionPages+1 {
+		t.Errorf("HTTP calls = %d, want at most %d", calls, maxGitHubVersionPages+1)
 	}
 }

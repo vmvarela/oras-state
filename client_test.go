@@ -550,6 +550,7 @@ func TestDelete_GHCRFallbackCallsPackagesAPI(t *testing.T) {
 		repository:   "ghcr.io/myorg/myrepo",
 		credentialFn: resolveCredentials("ghcr.io", Config{Token: "tok-123"}),
 		httpClient:   ghcrClient,
+		githubAPI:    ghcrClient,
 	}
 
 	client := newTestClient(repo)
@@ -660,6 +661,7 @@ func TestDeleteWorkspace_GHCRFallbackUsesOwnedTag(t *testing.T) {
 		repository:   "ghcr.io/myorg/myrepo",
 		credentialFn: resolveCredentials("ghcr.io", Config{Token: "tok-123"}),
 		httpClient:   ghcrClient,
+		githubAPI:    ghcrClient,
 	}
 
 	c := newTestClient(repo)
@@ -1154,6 +1156,33 @@ func TestPut_MissingVersionTagContentFailsClosed(t *testing.T) {
 	}
 	if got := mustResolve(ctx, t, fake, wc.stateTag); got.Digest != stateBefore.Digest {
 		t.Errorf("state tag moved to %s; no publication must have started", got.Digest)
+	}
+}
+
+// TestWorkspaceCheck_UnreadableStateTagFailsClosed — the identity fan-out in
+// checkWorkspace must not swallow a state tag that resolves but whose manifest
+// content is missing: that is unreadable state, not a concurrent deletion.
+func TestWorkspaceCheck_UnreadableStateTagFailsClosed(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeORASRepo()
+	c := newTestClient(&orasRepositoryClient{inner: fake})
+	wc := newWorkspaceClient(c, "default")
+
+	if err := c.Put(ctx, "default", []byte("state")); err != nil {
+		t.Fatalf("seed workspace: %v", err)
+	}
+	c.WaitForRetention()
+	tagWithoutBlob(t, ctx, fake, wc.stateTag)
+
+	// The direct proof: checkWorkspace reports the unreadable state instead of
+	// returning an observation whose stateManifest was silently left nil.
+	if _, err := wc.checkWorkspace(ctx); err == nil {
+		t.Fatal("checkWorkspace with unreadable state tag = nil, want fail-closed error")
+	}
+	// And an operation that runs it surfaces the failure rather than an empty
+	// observation.
+	if _, err := c.Get(ctx, "default"); err == nil {
+		t.Fatal("Get with unreadable state tag = nil, want fail-closed error")
 	}
 }
 
@@ -2515,5 +2544,39 @@ func TestUnlock_TreatsAlreadyDeletedLockAsSuccess(t *testing.T) {
 	}
 	if err := c.Unlock(ctx, id, "default"); err != nil {
 		t.Fatalf("Unlock when Delete returns 404 = %v, want nil", err)
+	}
+}
+
+// TestClose_ConcurrentWithPutDoesNotPanic exercises the shutdown pattern the
+// package documents (defer Close): a Put racing Close must never hit
+// "sync: WaitGroup misuse: Add called concurrently with Wait".
+func TestClose_ConcurrentWithPutDoesNotPanic(t *testing.T) {
+	ctx := context.Background()
+	c := newTestClient(&orasRepositoryClient{inner: newFakeORASRepo()})
+	c.config.MaxVersions = 2
+
+	var wg sync.WaitGroup
+	for i := 0; i < 50; i++ {
+		wg.Add(1)
+		go func(i int) {
+			defer wg.Done()
+			_ = c.Put(ctx, "default", []byte(fmt.Sprintf("v%d", i)))
+		}(i)
+	}
+	if err := c.Close(); err != nil {
+		t.Fatalf("Close: %v", err)
+	}
+	wg.Wait()
+	if err := c.Close(); err != nil {
+		t.Fatalf("second Close: %v", err)
+	}
+}
+
+func TestClose_IsIdempotent(t *testing.T) {
+	c := newTestClient(&orasRepositoryClient{inner: newFakeORASRepo()})
+	for i := 0; i < 2; i++ {
+		if err := c.Close(); err != nil {
+			t.Fatalf("Close call %d: %v", i+1, err)
+		}
 	}
 }

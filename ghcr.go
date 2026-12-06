@@ -22,11 +22,29 @@ import (
 
 var errNotGHCR = errors.New("not a ghcr.io repository")
 
+// githubAPIClient returns the client used for api.github.com calls. It must not
+// inherit the registry's TLS overrides: the GitHub bearer token travels on it.
+// Only tests set an override.
+func (r *orasRepositoryClient) githubAPIClient() *http.Client {
+	if r != nil && r.githubAPI != nil {
+		return r.githubAPI
+	}
+	return &http.Client{}
+}
+
 const (
 	ghcrHost              = "ghcr.io"
 	githubAPIBaseURL      = "https://api.github.com"
 	githubAPIVersion      = "2022-11-28"
 	githubVersionsPerPage = 100
+	// maxGitHubResponseBytes caps how much of a response body is decoded: a
+	// hostile or broken endpoint must not be able to grow memory without
+	// bound.
+	maxGitHubResponseBytes = 4 << 20
+	// maxGitHubVersionPages caps how many version pages a single listing may
+	// follow, so a broken endpoint that always reports a full page cannot
+	// loop until the operation deadline.
+	maxGitHubVersionPages = 1000
 
 	// ghcrDeleteMaxAttempts caps retries of the package-version DELETE when
 	// GitHub returns 404. A version freshly published to ghcr.io is sometimes
@@ -102,10 +120,7 @@ func tryDeleteGHCRTagCached(ctx context.Context, repo *orasRepositoryClient, tag
 		return fmt.Errorf("no credentials available for %s (need a token with delete:packages)", host)
 	}
 
-	client := repo.httpClient
-	if client == nil {
-		client = &http.Client{}
-	}
+	client := repo.githubAPIClient()
 
 	return deleteGitHubPackageVersionByTagCached(ctx, client, githubAPIBaseURL, owner, packageName, tag, token, expectedDigest, cache)
 }
@@ -132,19 +147,27 @@ func deleteGitHubPackageVersionByTag(ctx context.Context, client *http.Client, b
 }
 
 func deleteGitHubPackageVersionByTagCached(ctx context.Context, client *http.Client, baseURL, owner, packageName, tag, token, expectedDigest string, cache *ghcrVersionCache) error {
-	baseURL = strings.TrimRight(baseURL, "/")
-	pkgEscaped := url.PathEscape(packageName)
-	ownerEscaped := url.PathEscape(owner)
-
-	orgBase := fmt.Sprintf("%s/orgs/%s/packages/container/%s", baseURL, ownerEscaped, pkgEscaped)
+	orgBase := githubPackagesURL(baseURL, "orgs", owner, packageName)
 	if err := deleteFromGitHubPackagesEndpointCached(ctx, client, orgBase, tag, token, expectedDigest, cache); err == nil {
 		return nil
-	} else if !isHTTPStatus(err, http.StatusNotFound) {
+	} else if isGHCRDeleteAlreadyGone(err) || !isHTTPStatus(err, http.StatusNotFound) {
+		// A definitive already-gone verdict must not be retried under the user
+		// scope: an org name there 404s as a listing error, which would hide
+		// the idempotent-delete proof and fail the operation.
 		return err
 	}
 
-	userBase := fmt.Sprintf("%s/users/%s/packages/container/%s", baseURL, ownerEscaped, pkgEscaped)
+	userBase := githubPackagesURL(baseURL, "users", owner, packageName)
 	return deleteFromGitHubPackagesEndpointCached(ctx, client, userBase, tag, token, expectedDigest, cache)
+}
+
+// githubPackagesURL builds a Packages API path for one package. Owner and
+// package are escaped exactly once, here, so every call site addresses the
+// same route for nested names (GitHub expects %2F for a slash in the package
+// name; a raw slash 404s).
+func githubPackagesURL(baseURL, scope, owner, packageName string) string {
+	return fmt.Sprintf("%s/%s/%s/packages/container/%s",
+		strings.TrimRight(baseURL, "/"), scope, url.PathEscape(owner), url.PathEscape(packageName))
 }
 
 func deleteFromGitHubPackagesEndpointCached(ctx context.Context, client *http.Client, baseURL, tag, token, expectedDigest string, cache *ghcrVersionCache) error {
@@ -230,6 +253,9 @@ func scanEndpointPages(ctx context.Context, client *http.Client, baseURL, tag, t
 		return id, nil
 	}
 	for !ep.exhausted {
+		if ep.nextPage > maxGitHubVersionPages {
+			return 0, fmt.Errorf("github package version paging exceeded the %d-page cap", maxGitHubVersionPages)
+		}
 		versions, err := listGitHubPackageVersions(ctx, client, baseURL, ep.nextPage, token)
 		if err != nil {
 			if ep.nextPage == 1 && isHTTPStatus(err, http.StatusNotFound) {
@@ -302,13 +328,15 @@ func githubRequest(ctx context.Context, client *http.Client, method, urlStr, tok
 	if decode == nil {
 		return nil
 	}
-	return json.NewDecoder(resp.Body).Decode(decode)
+	return json.NewDecoder(io.LimitReader(resp.Body, maxGitHubResponseBytes)).Decode(decode)
 }
 
 func readGitHubErrorDetail(r io.Reader) string {
 	head, _ := io.ReadAll(io.LimitReader(r, 1024))
-	// Drain any remainder so the underlying TCP connection can be reused (HTTP/1.1 keep-alive).
-	_, _ = io.Copy(io.Discard, r)
+	// Drain the remainder so the underlying TCP connection can be reused
+	// (HTTP/1.1 keep-alive), but only up to a bound: the drain must not read
+	// an unbounded body either.
+	_, _ = io.CopyN(io.Discard, r, 1<<20)
 	var payload struct {
 		Message string `json:"message"`
 	}

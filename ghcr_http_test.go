@@ -223,10 +223,10 @@ func TestDeleteGitHubPackageVersionByTag_TagNotFound(t *testing.T) {
 		if !strings.Contains(err.Error(), "no package version matching tag and digest") {
 			t.Errorf("error = %v, want it to mention tag+digest match failure", err)
 		}
-		// A 404 from the org endpoint triggers the user-endpoint fallback,
-		// which repeats the lookup: one GET per endpoint.
-		if n := len(reqs()); n != 2 {
-			t.Errorf("requests = %d, want 2 (org GET, user GET)", n)
+		// An already-gone verdict is terminal: retrying the lookup under the
+		// user scope would 404 on the org name and hide the idempotent delete.
+		if n := len(reqs()); n != 1 {
+			t.Errorf("requests = %d, want 1 (org GET)", n)
 		}
 	})
 
@@ -244,10 +244,10 @@ func TestDeleteGitHubPackageVersionByTag_TagNotFound(t *testing.T) {
 		if !isHTTPStatus(err, http.StatusNotFound) {
 			t.Errorf("error = %v, want httpStatusErr 404", err)
 		}
-		// The user endpoint is retried after the org endpoint reports the
-		// tag missing; the short page ends each lookup after one GET.
-		if n := len(reqs()); n != 2 {
-			t.Errorf("requests = %d, want 2 (org GET, user GET)", n)
+		// The org lookup proves the version is gone, which is terminal: no
+		// retry under the user scope.
+		if n := len(reqs()); n != 1 {
+			t.Errorf("requests = %d, want 1 (org GET)", n)
 		}
 	})
 }
@@ -677,6 +677,7 @@ func TestTryDeleteGHCRTag_PassesTokenAndClientToGitHubAPI(t *testing.T) {
 		repository:   "ghcr.io/myorg/myrepo",
 		credentialFn: resolveCredentials("ghcr.io", Config{Token: "tok-abc"}),
 		httpClient:   client,
+		githubAPI:    client,
 	}
 
 	if err := tryDeleteGHCRTag(context.Background(), repo, "state-default", testDigest); err != nil {
@@ -704,6 +705,7 @@ func TestTryDeleteGHCRTag_PropagatesGitHubAPIError(t *testing.T) {
 		repository:   "ghcr.io/myorg/myrepo",
 		credentialFn: resolveCredentials("ghcr.io", Config{Token: "bad-token"}),
 		httpClient:   client,
+		githubAPI:    client,
 	}
 
 	err := tryDeleteGHCRTag(context.Background(), repo, "state-default", testDigest)
@@ -797,6 +799,7 @@ func TestDelete_GHCRLastTaggedVersionPublishesUnlockAnchor(t *testing.T) {
 		repository:   "ghcr.io/myorg/myrepo",
 		credentialFn: resolveCredentials("ghcr.io", Config{Token: "tok"}),
 		httpClient:   httpClient,
+		githubAPI:    httpClient,
 	}
 	c := newTestClient(repo)
 
@@ -869,6 +872,7 @@ func TestDelete_GHCRRepairsLegacyUnlockAnchor(t *testing.T) {
 		repository:   "ghcr.io/myorg/myrepo",
 		credentialFn: resolveCredentials("ghcr.io", Config{Token: "tok"}),
 		httpClient:   httpClient,
+		githubAPI:    httpClient,
 	})
 	if err := c.Put(ctx, "default", []byte("state")); err != nil {
 		t.Fatalf("Put: %v", err)
@@ -952,6 +956,7 @@ func TestDeleteWorkspace_GHCRBatchesVersionPaging(t *testing.T) {
 		repository:   "ghcr.io/myorg/myrepo",
 		credentialFn: resolveCredentials("ghcr.io", Config{Token: "tok"}),
 		httpClient:   httpClient,
+		githubAPI:    httpClient,
 	}
 	c := newTestClient(repo)
 	c.config.MaxVersions = 10
@@ -986,5 +991,62 @@ func TestTryDeleteGHCRTag_NoToken(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "no credentials available") {
 		t.Errorf("error = %v, want it to mention missing credentials", err)
+	}
+}
+
+// TestDelete_GHCRFallbackTagAlreadyGone pins idempotent deletion on GHCR: when
+// the Packages API has no version matching the pinned tag and digest, the
+// version is already gone and Delete must succeed, matching the OCI path's
+// treatment of 404.
+func TestDelete_GHCRFallbackTagAlreadyGone(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeORASRepo()
+	httpClient := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.Contains(r.URL.Path, "/orgs/") {
+			return fakeGitHubResponse(http.StatusOK, "[]"), nil
+		}
+		// GitHub answers 404 for an org name under the user scope, so the
+		// already-gone verdict must come from the org listing and not be
+		// discarded on the way to the wrong endpoint.
+		return fakeGitHubResponse(http.StatusNotFound, `{"message":"Not Found"}`), nil
+	})}
+	c := newTestClient(&orasRepositoryClient{
+		inner:        &deleteUnsupportedRepo{delegatingRepo{fake}},
+		repository:   "ghcr.io/myorg/myrepo",
+		credentialFn: resolveCredentials("ghcr.io", Config{Token: "tok"}),
+		githubAPI:    httpClient,
+	})
+	if err := c.Put(ctx, "default", []byte("v1")); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	if err := c.Delete(ctx, "default"); err != nil {
+		t.Fatalf("Delete over an already-gone GHCR version = %v, want nil", err)
+	}
+}
+
+// TestDelete_GHCRFallbackListingNotFoundIsAnError keeps the other 404 an error:
+// a package-listing 404 means the wrong owner or endpoint, so Delete must not
+// report success because nothing could be looked up.
+func TestDelete_GHCRFallbackListingNotFoundIsAnError(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeORASRepo()
+	httpClient := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+		return fakeGitHubResponse(http.StatusNotFound, `{"message":"Not Found"}`), nil
+	})}
+	c := newTestClient(&orasRepositoryClient{
+		inner:        &deleteUnsupportedRepo{delegatingRepo{fake}},
+		repository:   "ghcr.io/myorg/myrepo",
+		credentialFn: resolveCredentials("ghcr.io", Config{Token: "tok"}),
+		githubAPI:    httpClient,
+	})
+	if err := c.Put(ctx, "default", []byte("v1")); err != nil {
+		t.Fatalf("Put: %v", err)
+	}
+	err := c.Delete(ctx, "default")
+	if err == nil {
+		t.Fatal("Delete with an unlistable package = nil, want an error")
+	}
+	if !strings.Contains(err.Error(), "GHCR API fallback failed") {
+		t.Fatalf("Delete = %v, want a GHCR fallback failure", err)
 	}
 }

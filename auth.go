@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"runtime/debug"
 	"strings"
 	"sync"
 	"time"
@@ -58,12 +59,36 @@ func BuildHTTPClient(skipVerify bool, caFile string) (*http.Client, error) {
 // Defaults to "dev" for development builds.
 var Version = "dev"
 
+// modulePath is this module's import path, used to find the version the
+// consumer's build resolved for it.
+const modulePath = "github.com/vmvarela/oras-state"
+
+// moduleVersion reports the version this package was built into. A library
+// cannot be stamped by its own CI, so the consumer's build info is the only
+// reliable source; Version remains the explicit override.
+func moduleVersion() string {
+	if Version != "" && Version != "dev" {
+		return Version
+	}
+	if info, ok := debug.ReadBuildInfo(); ok {
+		if info.Main.Path == modulePath && info.Main.Version != "" && info.Main.Version != "(devel)" {
+			return info.Main.Version
+		}
+		for _, dep := range info.Deps {
+			if dep.Path == modulePath {
+				return dep.Version
+			}
+		}
+	}
+	return Version
+}
+
 // userAgent returns the User-Agent string for HTTP requests.
 func userAgent(configured ...string) string {
 	if len(configured) > 0 && configured[0] != "" {
 		return configured[0]
 	}
-	return "oras-state/" + Version
+	return "oras-state/" + moduleVersion()
 }
 
 // WorkspaceLayout controls how logical state/workspace names map to OCI tags.
@@ -106,8 +131,14 @@ type Config struct {
 	// PlainHTTP explicitly selects HTTP instead of HTTPS.
 	PlainHTTP bool
 	// TLSSkipVerify disables HTTPS certificate verification without selecting HTTP.
+	// Applies to registry traffic only, never to api.github.com: an egress proxy
+	// that intercepts TLS must be trusted through the system pool for GitHub
+	// Packages calls (HTTP(S)_PROXY still applies, Go's default transport honours it).
 	TLSSkipVerify bool
 	// CAFile is the path to a PEM file with custom CA certificates for TLS.
+	// Applies to registry traffic only, never to api.github.com: an egress proxy
+	// that intercepts TLS must be trusted through the system pool for GitHub
+	// Packages calls (HTTP(S)_PROXY still applies, Go's default transport honours it).
 	CAFile string
 	// Username, Password, Token: tests/library only, see resolveCredentials.
 	// Username is the explicit registry username (priority 2 credential).
@@ -145,6 +176,10 @@ type Client struct {
 	config       Config
 	retentionSem chan struct{}
 	retentionWg  sync.WaitGroup
+	// retentionMu serializes retentionWg.Add against Close's Wait: Add
+	// concurrently with Wait panics, and the mutex is never held while
+	// retention work runs.
+	retentionMu sync.Mutex
 }
 
 // orasRepository is the minimal interface for OCI repository operations
@@ -167,6 +202,11 @@ type orasRepositoryClient struct {
 	inner        orasRepository
 	credentialFn orasCredentials.CredentialFunc
 	httpClient   *http.Client
+	// githubAPI overrides the client used for api.github.com calls. It exists so
+	// tests can intercept those requests; nil means a default-TLS client, which
+	// is what production uses because the GitHub token must never inherit the
+	// registry's TLS overrides.
+	githubAPI *http.Client
 }
 
 // accessToken returns the access token for GHCR API calls. Falls back to the
