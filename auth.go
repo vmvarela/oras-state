@@ -75,7 +75,7 @@ func moduleVersion() string {
 			return info.Main.Version
 		}
 		for _, dep := range info.Deps {
-			if dep.Path == modulePath {
+			if dep.Path == modulePath && dep.Version != "" && dep.Version != "(devel)" {
 				return dep.Version
 			}
 		}
