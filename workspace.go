@@ -148,7 +148,7 @@ func (wc *workspaceClient) checkWorkspace(ctx context.Context) (workspaceObserva
 	for _, tag := range identityTags {
 		g.Go(func() error {
 			name, manifest, err := workspaceIdentityFromTag(gctx, wc.client.repoClient, tag)
-			if isNotFound(err) {
+			if isNotFound(err) && !isMissingContent(err) {
 				// Concurrent deletion: no object remains to inspect.
 				return nil
 			}

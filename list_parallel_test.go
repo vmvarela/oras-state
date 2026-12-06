@@ -552,3 +552,51 @@ func TestVerifiedVersionsFailsClosedOnForeignTag(t *testing.T) {
 		t.Fatalf("verifiedVersions = %v, want identity mismatch", err)
 	}
 }
+
+// ─── Copy inventory ───────────────────────────────────────────────────────────
+
+func TestInventoryTagsParallelBounded(t *testing.T) {
+	fake := newFakeORASRepo()
+	for i := 0; i < 12; i++ {
+		addCopyArtifact(t, fake, fmt.Sprintf("inv-%02d", i), nil)
+	}
+	gate := newGatedRepo(fake, "inv-")
+	c := newTestClient(&orasRepositoryClient{inner: gate})
+
+	synctest.Test(t, func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		var inventory map[string]ocispec.Descriptor
+		runBounded(t, gate, func() error {
+			var err error
+			inventory, err = c.inventoryCopyTags(ctx, false)
+			return err
+		})
+		if len(inventory) != 12 {
+			t.Fatalf("inventory = %d tags, want 12", len(inventory))
+		}
+		for i := 0; i < 12; i++ {
+			if _, ok := inventory[fmt.Sprintf("inv-%02d", i)]; !ok {
+				t.Fatalf("inventory is missing inv-%02d", i)
+			}
+		}
+	})
+}
+
+func TestInventoryTagsFailsClosedOnVanishedTag(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeORASRepo()
+	for i := 0; i < 5; i++ {
+		addCopyArtifact(t, fake, fmt.Sprintf("inv-%02d", i), nil)
+	}
+	repo := &vanishingTagRepo{delegatingRepo: delegatingRepo{inner: fake}, tag: "inv-03"}
+	c := newTestClient(&orasRepositoryClient{inner: repo})
+
+	inventory, err := c.inventoryCopyTags(ctx, false)
+	if err == nil || !strings.Contains(err.Error(), "disappeared") {
+		t.Fatalf("inventoryCopyTags = %v, want a fail-closed error on the vanished tag", err)
+	}
+	if inventory != nil {
+		t.Fatalf("inventory = %v, want no map when the inventory fails", inventory)
+	}
+}

@@ -10,6 +10,7 @@ func normalizeRegistryHost(s string) string {
 	s = strings.TrimPrefix(s, "https://")
 	s = strings.TrimPrefix(s, "http://")
 	s = strings.TrimSuffix(s, "/")
+	s = strings.TrimSuffix(s, "/v1")
 	s = strings.ToLower(s)
 	if s == "index.docker.io/v1" {
 		s = "index.docker.io"

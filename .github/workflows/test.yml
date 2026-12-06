@@ -27,7 +27,9 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - run: go test -race -count=1 -timeout 10m ./...
+      - run: go test -race -count=1 -timeout 10m -coverprofile=coverage.out ./...
+      - name: Coverage summary
+        run: go tool cover -func=coverage.out | tail -n 1
 
   lint:
     name: Lint
@@ -42,6 +44,13 @@ jobs:
         run: |
           if [[ -n "$(git status --porcelain go.mod go.sum)" ]]; then
             git diff -- go.mod go.sum
+            exit 1
+          fi
+      - name: Check formatting
+        run: |
+          unformatted="$(gofmt -l .)"
+          if [[ -n "$unformatted" ]]; then
+            echo "$unformatted"
             exit 1
           fi
       - run: go vet ./...

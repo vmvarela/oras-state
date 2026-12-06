@@ -2,6 +2,7 @@ package orasstate
 
 import (
 	"errors"
+	"net/http"
 	"testing"
 )
 
@@ -131,5 +132,24 @@ func TestTryDeleteGHCRTag_NilRepo(t *testing.T) {
 	err := tryDeleteGHCRTag(t.Context(), nil, "some-tag", testDigest)
 	if err == nil {
 		t.Error("tryDeleteGHCRTag expected error for nil repository")
+	}
+}
+
+func TestGHCR_APIClientTLSIsolation(t *testing.T) {
+	registry, err := BuildHTTPClient(true, "")
+	if err != nil {
+		t.Fatalf("BuildHTTPClient: %v", err)
+	}
+	repo := &orasRepositoryClient{repository: "ghcr.io/o/r", httpClient: registry}
+	c := repo.githubAPIClient()
+	if c == registry {
+		t.Fatal("github api client must not be the registry client")
+	}
+	if c.Transport != nil {
+		tr, ok := c.Transport.(*http.Transport)
+		if ok && tr.TLSClientConfig != nil && tr.TLSClientConfig.InsecureSkipVerify {
+			t.Fatal("github api client must not inherit InsecureSkipVerify")
+		}
+		t.Fatalf("github api client transport = %T, want the default verified transport", c.Transport)
 	}
 }

@@ -669,6 +669,46 @@ func TestCopyTo_MissingDestinationRepositoryIsEmpty(t *testing.T) {
 	}
 }
 
+// TestCopyTo_EmptyPlanCreatesNothingAndSucceeds covers a plan with nothing to
+// write: the destination package is never created, so the final destination
+// inventory must tolerate a repository that does not exist.
+func TestCopyTo_EmptyPlanCreatesNothingAndSucceeds(t *testing.T) {
+	ctx := context.Background()
+	src, _ := newCopyClient(t, "example/src", WorkspaceLayoutHashed)
+
+	plan, err := src.PlanCopy(ctx)
+	if err != nil {
+		t.Fatalf("PlanCopy: %v", err)
+	}
+	if n := len(plan.Artifacts()); n != 0 {
+		t.Fatalf("plan = %d artifacts, want 0", n)
+	}
+
+	repo := &appearingRepo{delegatingRepo: delegatingRepo{inner: newFakeORASRepo()}}
+	repo.missing.Store(true)
+	dst := &Client{
+		repoClient:   &orasRepositoryClient{repository: "example/dst", inner: repo},
+		retentionSem: make(chan struct{}, 3),
+	}
+
+	report, err := src.CopyTo(ctx, dst, plan)
+	if err != nil {
+		t.Fatalf("CopyTo with an empty plan into a missing destination: %v", err)
+	}
+	if len(report.Copied) != 0 || len(report.Existing) != 0 {
+		t.Fatalf("report = %+v, want nothing copied or existing", report)
+	}
+	if !repo.missing.Load() {
+		t.Fatal("CopyTo wrote into the destination despite an empty plan")
+	}
+	repo.inner.mu.Lock()
+	destTags := len(repo.inner.tags)
+	repo.inner.mu.Unlock()
+	if destTags != 0 {
+		t.Fatalf("destination holds %d tags, want 0", destTags)
+	}
+}
+
 // notFoundOnceTagRepo returns errdef.ErrNotFound from the first Tag call: the
 // pre-push digest GET 404 that GHCR produces intermittently.
 type notFoundOnceTagRepo struct {

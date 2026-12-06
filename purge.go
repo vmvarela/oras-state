@@ -87,12 +87,13 @@ func (e *PurgeVerificationError) Unwrap() error { return e.Err }
 // and Put enforces MaxVersions. GHCR cannot delete manifests through the OCI
 // API and never prunes history, so unused versions accumulate.
 //
-// Purge captures one tag inventory after the lock check and uses it for both
-// candidate selection and post-deletion verification, so a dry run reports
-// exactly what an apply would delete. It never removes a version whose digest
-// a tag outside the selection still references, and it never removes the last
-// tagged version of the package: GHCR rejects that, and a package without
-// tagged versions cannot be recovered in place.
+// Purge captures one tag inventory and checks it for live locks before any
+// deletion, then uses it for both candidate selection and post-deletion
+// verification, so a dry run reports exactly what an apply would delete. It
+// never removes a version whose digest a tag outside the selection still
+// references, and it never removes the last tagged version of the package:
+// GHCR rejects that, and a package without tagged versions cannot be
+// recovered in place.
 //
 // When applying, post-deletion verification has its own VerifyTimeout budget.
 // The caller's context bounds both phases. If verification fails, Purge returns
@@ -122,10 +123,6 @@ func (c *Client) Purge(callerCtx context.Context, opts PurgeOptions) (PurgeRepor
 		return report, fmt.Errorf("purging %s needs a token with delete:packages and package admin", c.repoClient.repository)
 	}
 
-	if err := c.rejectLiveLocks(ctx); err != nil {
-		return report, err
-	}
-
 	// T₀ is the single inventory: candidate selection and post-deletion
 	// verification both read it, so dry run and apply cannot diverge, and
 	// verification never re-lists a tag the deletions may have removed.
@@ -134,10 +131,13 @@ func (c *Client) Purge(callerCtx context.Context, opts PurgeOptions) (PurgeRepor
 		return report, err
 	}
 
-	client := c.repoClient.httpClient
-	if client == nil {
-		client = &http.Client{}
+	// The lock check reads T₀ instead of listing the repository again, and
+	// still runs before any deletion.
+	if err := c.rejectLiveLocks(ctx, inventory); err != nil {
+		return report, err
 	}
+
+	client := c.repoClient.githubAPIClient()
 	versions, endpoint, err := listAllGitHubPackageVersions(ctx, client, githubAPIBaseURL, owner, packageName, token)
 	if err != nil {
 		return report, err
@@ -187,13 +187,12 @@ func (c *Client) Purge(callerCtx context.Context, opts PurgeOptions) (PurgeRepor
 }
 
 // rejectLiveLocks refuses to purge while any workspace holds a lock. A stale
-// lock also refuses: retiring it is the caller's decision, not a guess.
-func (c *Client) rejectLiveLocks(ctx context.Context) error {
-	tags, err := listRepoTags(ctx, c.repoClient.inner)
-	if err != nil {
-		return err
-	}
-	for _, tag := range tags {
+// lock also refuses: retiring it is the caller's decision, not a guess. It
+// works from the inventory T₀, so Purge lists the repository only once; a lock
+// tag that vanished never reaches here because the inventory itself fails
+// closed on it.
+func (c *Client) rejectLiveLocks(ctx context.Context, inventory map[string]ocispec.Descriptor) error {
+	for _, tag := range slices.Sorted(maps.Keys(inventory)) {
 		var id string
 		switch {
 		case strings.HasPrefix(tag, lockTagPrefix):
@@ -203,14 +202,7 @@ func (c *Client) rejectLiveLocks(ctx context.Context) error {
 		default:
 			continue
 		}
-		desc, err := resolveCopyTag(ctx, c.repoClient.inner, tag)
-		if err != nil {
-			if isNotFound(err) {
-				continue
-			}
-			return err
-		}
-		data, err := copyManifestFromDescriptor(ctx, c.repoClient.inner, desc)
+		data, err := copyManifestFromDescriptor(ctx, c.repoClient.inner, inventory[tag])
 		if err != nil {
 			return err
 		}
@@ -415,13 +407,16 @@ func (c *Client) verifySurvivingManifests(ctx context.Context, inventory map[str
 // endpoint that answered (organisation first, user second).
 func listAllGitHubPackageVersions(ctx context.Context, client *http.Client, baseURL, owner, packageName, token string) ([]githubPackageVersion, string, error) {
 	bases := []string{
-		fmt.Sprintf("%s/orgs/%s/packages/container/%s", baseURL, owner, packageName),
-		fmt.Sprintf("%s/users/%s/packages/container/%s", baseURL, owner, packageName),
+		githubPackagesURL(baseURL, "orgs", owner, packageName),
+		githubPackagesURL(baseURL, "users", owner, packageName),
 	}
 	var lastErr error
 	for _, base := range bases {
 		var all []githubPackageVersion
 		for page := 1; ; page++ {
+			if page > maxGitHubVersionPages {
+				return nil, "", fmt.Errorf("github package version paging exceeded the %d-page cap", maxGitHubVersionPages)
+			}
 			batch, err := listGitHubPackageVersions(ctx, client, base, page, token)
 			if err != nil {
 				lastErr = err

@@ -327,3 +327,33 @@ func TestTokenCredential(t *testing.T) {
 		t.Errorf("credential = %+v, want the token as access token", other)
 	}
 }
+
+func TestUserAgent_ExplicitOverrideWins(t *testing.T) {
+	if got := userAgent("custom/1"); got != "custom/1" {
+		t.Errorf("userAgent(\"custom/1\") = %q, want %q", got, "custom/1")
+	}
+}
+
+func TestUserAgent_DefaultsToModuleVersion(t *testing.T) {
+	orig := Version
+	Version = "9.9.9"
+	t.Cleanup(func() { Version = orig })
+
+	if got := userAgent(); got != "oras-state/9.9.9" {
+		t.Errorf("userAgent() = %q, want %q", got, "oras-state/9.9.9")
+	}
+}
+
+func TestUserAgent_NeverEmpty(t *testing.T) {
+	orig := Version
+	Version = "dev"
+	t.Cleanup(func() { Version = orig })
+
+	got := userAgent()
+	if !strings.HasPrefix(got, "oras-state/") {
+		t.Fatalf("userAgent() = %q, want prefix %q", got, "oras-state/")
+	}
+	if suffix := strings.TrimPrefix(got, "oras-state/"); suffix == "" {
+		t.Errorf("userAgent() = %q, want a non-empty version suffix", got)
+	}
+}
