@@ -108,8 +108,10 @@ Locks are cooperative: `VerifyLock` cannot fence a rival writer or make a later 
 OCI tags are last-writer-wins, not [compare-and-swap](docs/oci-cas-investigation.md).
 Versioned `Put` reads the current version after checking the workspace marker (hashed layout) and preparing the payload; this narrows the window but does not close it.
 Generation-aware lock metadata and bounded read-back checks help detect ambiguous writes, but you still need to coordinate writers.
+If a lock-tag push has an ambiguous result, `Lock` can recover by verifying its own manifest. It does not replay the push, even if a read reports the tag missing.
 
 - `ErrMutableTagMoved`: stop and inspect the state; don't blindly retry the publication.
+- `StrandedLockError`: `Lock` published its tag but could neither verify nor clean it up. Use `errors.As` to get the lock tag and ID. This is not contention; inspect the lock before attempting to unlock it.
 - `ErrForeignAlias`: a tag outside the operation's ownership shares a digest it would delete. Inspect the tag; stop all writers before retrying.
 - `PartialPublicationError`: a later step, such as publishing the history tag, failed after the main state tag was published. Do not treat it as a rollback or assume that revision is still current.
 

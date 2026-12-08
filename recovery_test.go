@@ -1050,6 +1050,22 @@ func TestLock_VerificationFailureWithFailingCleanupSurfaced(t *testing.T) {
 	if !errors.Is(err, cleanupErr) {
 		t.Errorf("error = %v; the cleanup failure must be surfaced alongside it", err)
 	}
+	var stranded *StrandedLockError
+	if !errors.As(err, &stranded) {
+		t.Fatalf("error = %v, want *StrandedLockError", err)
+	}
+	if stranded.LockTag != c.lockTag || stranded.LockID != "cleanup-fail-lock" ||
+		!errors.Is(stranded.VerificationErr, verifyErr) || !errors.Is(stranded.CleanupErr, cleanupErr) {
+		t.Errorf("stranded fields = %+v", stranded)
+	}
+	want := fmt.Sprintf("%s; additionally, %s (the workspace may remain locked under tag %q until it is cleared via Unlock or TTL expiry)", stranded.VerificationErr, stranded.CleanupErr, c.lockTag)
+	if err.Error() != want {
+		t.Errorf("error = %q, want %q", err, want)
+	}
+	var contention *LockError
+	if errors.As(err, &contention) || errors.Is(err, errStateLocked) {
+		t.Errorf("stranded error classified as contention: %v", err)
+	}
 
 	// Inspectable/recoverable remote state: the lock tag still resolves to
 	// our manifest with our holder ID (read the blob directly to bypass the

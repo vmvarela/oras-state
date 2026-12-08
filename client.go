@@ -156,9 +156,9 @@ func (e *LockError) Unwrap() error { return e.Err }
 // response while publishing to a mutable OCI tag, the tag resolves to a
 // foreign manifest — or its state cannot be determined. OCI tags have no CAS,
 // so re-applying the publication would blindly overwrite whoever published
-// last; the operation fails closed instead. Callers must treat this as
-// "another writer may have won the tag": for the lock tag report contention,
-// for the state tag refuse the write and ask for a fresh lock.
+// last; the operation fails closed instead. Lock may verify its own
+// publication on a follow-up read, or report contention if a rival is
+// confirmed. For the state tag, refuse the write and ask for a fresh lock.
 var ErrMutableTagMoved = errors.New("mutable OCI tag moved or ambiguous")
 
 // ErrForeignAlias reports that a digest this operation was about to delete is
@@ -198,6 +198,32 @@ func (e *PartialPublicationError) Error() string {
 }
 
 func (e *PartialPublicationError) Unwrap() error { return e.Err }
+
+// StrandedLockError reports that Lock published its tag but could neither
+// verify nor clean it up. It is not a contention error. The lock may remain
+// under LockTag until Unlock clears it with LockID or the lease expires.
+type StrandedLockError struct {
+	LockTag         string
+	LockID          string
+	VerificationErr error
+	CleanupErr      error
+}
+
+func (e *StrandedLockError) Error() string {
+	return fmt.Sprintf("%v; additionally, %v (the workspace may remain locked under tag %q until it is cleared via Unlock or TTL expiry)", e.VerificationErr, e.CleanupErr, e.LockTag)
+}
+
+// Unwrap exposes the verification and cleanup failures.
+func (e *StrandedLockError) Unwrap() []error {
+	var causes []error
+	if e.VerificationErr != nil {
+		causes = append(causes, e.VerificationErr)
+	}
+	if e.CleanupErr != nil {
+		causes = append(causes, e.CleanupErr)
+	}
+	return causes
+}
 
 // ─── Internal types ───────────────────────────────────────────────────────────
 
@@ -1150,6 +1176,8 @@ func (c *Client) effectiveLockStabilityDelay() time.Duration {
 }
 
 // Lock acquires a lock for the given stateID. Returns the lock ID on success.
+// It returns *LockError on contention or *StrandedLockError if publication
+// succeeded but verification and cleanup both failed.
 func (c *Client) Lock(ctx context.Context, stateID string, info LockInfo) (string, error) {
 	ctx, cancel := c.opContext(ctx)
 	defer cancel()
@@ -1175,7 +1203,8 @@ func (c *Client) Lock(ctx context.Context, stateID string, info LockInfo) (strin
 // Post: on success, returns info.ID and the lock tag references a manifest with
 //
 //	Generation == previous_generation+1 and HolderID == info.ID.
-//	On failure with an existing lock, returns *LockError with Info populated.
+//	On contention, returns *LockError. If verification and cleanup both fail
+//	after publication, returns *StrandedLockError.
 //
 // Bounding function (termination): the function does not loop; it performs at
 // most one stale-lock clear followed by one tag+verify attempt. All retries are
@@ -1228,28 +1257,50 @@ func (wc *workspaceClient) lock(ctx context.Context, info *LockInfo) (string, er
 		return "", err
 	}
 
-	manifestDesc, err := wc.packLockManifest(ctx, string(infoBytes), newGeneration, leaseExpiry, info.ID)
+	// Packing pushes content by digest, not the mutable lock tag.
+	manifestDesc, err := retryWithResult(ctx, func(ctx context.Context) (ocispec.Descriptor, error) {
+		return wc.packLockManifest(ctx, string(infoBytes), newGeneration, leaseExpiry, info.ID)
+	})
 	if err != nil {
 		return "", err
 	}
+	if isStoredLeaseExpired(&lockManifestData{LeaseExpiry: leaseExpiry}) {
+		return "", fmt.Errorf("lock lease for tag %q expired before publication", wc.lockTag)
+	}
 
-	if err := wc.publishMutableTag(ctx, manifestDesc, wc.lockTag); err != nil {
-		if errors.Is(err, ErrMutableTagMoved) {
-			// The lock tag points at (or may point at) another holder's
-			// manifest: report contention instead of clobbering the rival.
-			// The returned *LockError must let errors.Is see BOTH
-			// classifications — errStateLocked (contention semantics,
-			// unchanged for callers) and ErrMutableTagMoved (moved/ambiguous
-			// publication) — while Info keeps the fetched holder.
-			if held, _, fetchErr := wc.fetchManifestWithDesc(ctx, wc.lockTag); fetchErr == nil {
-				existing, _ := parseLockInfo(&held, wc.stateTag)
-				return "", &LockError{
-					Info: existing,
-					Err:  fmt.Errorf("%w: lock tag %q moved during acquisition: %w", errStateLocked, wc.lockTag, err),
-				}
-			}
+	publishErr := wc.publishMutableTag(ctx, manifestDesc, wc.lockTag)
+	movedLock := func(held *ocispec.Manifest) error {
+		data, err := parseLockManifestData(held)
+		if err != nil {
+			return publishErr
 		}
-		return "", err
+		existing, err := parseLockInfo(held, wc.stateTag)
+		if err != nil || existing == nil || existing.ID == "" || existing.ID == info.ID {
+			return publishErr
+		}
+		if id := held.Annotations[annotationLockID]; id != "" && id != existing.ID {
+			return publishErr
+		}
+		if data.HolderID != "" && data.HolderID != existing.ID {
+			return publishErr
+		}
+		return &LockError{
+			Info: existing,
+			Err:  fmt.Errorf("%w: lock tag %q moved during acquisition: %w", errStateLocked, wc.lockTag, publishErr),
+		}
+	}
+	if publishErr != nil {
+		if !errors.Is(publishErr, ErrMutableTagMoved) {
+			return "", publishErr
+		}
+		held, desc, fetchErr := wc.fetchManifestWithDesc(ctx, wc.lockTag)
+		if fetchErr != nil {
+			return "", publishErr
+		}
+		if desc.Digest != manifestDesc.Digest {
+			return "", movedLock(&held)
+		}
+		// The expected manifest landed. Verify it normally, without another push.
 	}
 
 	// Post-write verification: one fetch, both parses — ensure we hold the lock.
@@ -1291,20 +1342,31 @@ func (wc *workspaceClient) lock(ctx context.Context, info *LockInfo) (string, er
 	// cleanup failure so a stranded lock is visible instead of silent.
 	failVerification := func(err error) error {
 		if cleanupErr := cleanupOurTag(); cleanupErr != nil {
-			return fmt.Errorf("%w; additionally, %w (the workspace may remain locked under tag %q until it is cleared via Unlock or TTL expiry)", err, cleanupErr, wc.lockTag)
+			return &StrandedLockError{
+				LockTag:         wc.lockTag,
+				LockID:          info.ID,
+				VerificationErr: err,
+				CleanupErr:      cleanupErr,
+			}
 		}
 		return err
 	}
 
-	held, _, err := wc.fetchManifestWithDesc(ctx, wc.lockTag)
+	held, heldDesc, err := wc.fetchManifestWithDesc(ctx, wc.lockTag)
 	if err != nil {
 		return "", failVerification(fmt.Errorf("failed to verify lock acquisition: %w", err))
+	}
+	if publishErr != nil && heldDesc.Digest != manifestDesc.Digest {
+		return "", movedLock(&held)
 	}
 	verified, err := parseLockManifestData(&held)
 	if err != nil {
 		return "", failVerification(fmt.Errorf("failed to verify lock acquisition: %w", err))
 	}
 	if verified.Generation != newGeneration || verified.HolderID != info.ID {
+		if publishErr != nil {
+			return "", failVerification(fmt.Errorf("failed to verify recovered lock %q: unexpected generation or holder", wc.lockTag))
+		}
 		existing, _ := parseLockInfo(&held, wc.stateTag)
 		return "", &LockError{Info: existing, Err: fmt.Errorf("%w (lost race)", errStateLocked)}
 	}
@@ -1323,20 +1385,32 @@ func (wc *workspaceClient) lock(ctx context.Context, info *LockInfo) (string, er
 	case <-timer.C:
 	}
 
-	// If digest/generation/holder are no longer ours, a rival won: report
-	// contention and do NOT clear a tag that points at another holder.
+	// A different digest is not ours to clear. After an ambiguous publish,
+	// report contention only when the read confirms a different holder.
 	stable, stableDesc, err := wc.fetchManifestWithDesc(ctx, wc.lockTag)
 	if err != nil {
 		return "", failVerification(fmt.Errorf("failed to confirm lock stability: %w", err))
 	}
 	if stableDesc.Digest != manifestDesc.Digest {
+		if publishErr != nil {
+			return "", movedLock(&stable)
+		}
 		existing, _ := parseLockInfo(&stable, wc.stateTag)
 		return "", &LockError{Info: existing, Err: fmt.Errorf("%w (lost race)", errStateLocked)}
 	}
 	stableData, err := parseLockManifestData(&stable)
 	if err != nil || stableData.Generation != newGeneration || stableData.HolderID != info.ID {
+		if publishErr != nil {
+			if err == nil {
+				err = fmt.Errorf("unexpected generation or holder")
+			}
+			return "", failVerification(fmt.Errorf("failed to confirm recovered lock stability: %w", err))
+		}
 		existing, _ := parseLockInfo(&stable, wc.stateTag)
 		return "", &LockError{Info: existing, Err: fmt.Errorf("%w (lost race)", errStateLocked)}
+	}
+	if publishErr != nil && isStoredLeaseExpired(stableData) {
+		return "", failVerification(fmt.Errorf("recovered lock for tag %q expired before acquisition could be verified", wc.lockTag))
 	}
 
 	return info.ID, nil
