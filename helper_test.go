@@ -178,3 +178,17 @@ func readLockData(t *testing.T, ctx context.Context, wc *workspaceClient) *lockM
 	}
 	return data
 }
+
+// Seed a digest-addressed fixture for tests simulating other writers.
+func (wc *workspaceClient) packLockManifest(ctx context.Context, info string, generation, expiry int64, id string) (ocispec.Descriptor, error) {
+	m, err := wc.prepareLock(ctx, info, generation, expiry, id)
+	if err != nil {
+		return ocispec.Descriptor{}, err
+	}
+	return m.desc, wc.client.repoClient.inner.Push(ctx, m.desc, bytes.NewReader(m.body))
+}
+
+func (wc *workspaceClient) holdsUnlockMarker(ctx context.Context, desc ocispec.Descriptor) bool {
+	_, ok := wc.unlockMarkerBytes(ctx, desc)
+	return ok
+}

@@ -135,9 +135,9 @@ type raceSimulatingRepo struct {
 	rivalData []byte
 }
 
-func (r *raceSimulatingRepo) Tag(ctx context.Context, desc ocispec.Descriptor, reference string) error {
+func (r *raceSimulatingRepo) PushReference(ctx context.Context, desc ocispec.Descriptor, body io.Reader, reference string) error {
 	// Always delegate first.
-	if err := r.delegatingRepo.Tag(ctx, desc, reference); err != nil {
+	if err := r.delegatingRepo.PushReference(ctx, desc, body, reference); err != nil {
 		return err
 	}
 	r.mu.Lock()
@@ -209,8 +209,8 @@ type sameGenRaceRepo struct {
 	rivalData []byte
 }
 
-func (r *sameGenRaceRepo) Tag(ctx context.Context, desc ocispec.Descriptor, reference string) error {
-	if err := r.delegatingRepo.Tag(ctx, desc, reference); err != nil {
+func (r *sameGenRaceRepo) PushReference(ctx context.Context, desc ocispec.Descriptor, body io.Reader, reference string) error {
+	if err := r.delegatingRepo.PushReference(ctx, desc, body, reference); err != nil {
 		return err
 	}
 	r.mu.Lock()
@@ -237,8 +237,8 @@ type tagCancelRepo struct {
 	deleteUnsupported bool
 }
 
-func (r *tagCancelRepo) Tag(ctx context.Context, desc ocispec.Descriptor, reference string) error {
-	err := r.delegatingRepo.Tag(ctx, desc, reference)
+func (r *tagCancelRepo) PushReference(ctx context.Context, desc ocispec.Descriptor, body io.Reader, reference string) error {
+	err := r.delegatingRepo.PushReference(ctx, desc, body, reference)
 	if err == nil && reference == r.lockTag {
 		r.cancel()
 	}
@@ -1690,12 +1690,12 @@ type preflightRivalRepo struct {
 	rivalData []byte
 }
 
-func (r *preflightRivalRepo) Tag(ctx context.Context, desc ocispec.Descriptor, reference string) error {
+func (r *preflightRivalRepo) PushReference(ctx context.Context, desc ocispec.Descriptor, body io.Reader, reference string) error {
 	if reference == r.raceTag {
 		_ = r.Push(ctx, r.rivalDesc, bytes.NewReader(r.rivalData))
 		return r.delegatingRepo.Tag(ctx, r.rivalDesc, reference)
 	}
-	return r.delegatingRepo.Tag(ctx, desc, reference)
+	return r.delegatingRepo.PushReference(ctx, desc, body, reference)
 }
 
 func TestRemoteClient_RetagToUnlocked_RivalWinsBetweenPreflightAndRetag(t *testing.T) {
@@ -2411,8 +2411,8 @@ type lockRaceOverwriteRepo struct {
 	rivalDesc ocispec.Descriptor
 }
 
-func (r *lockRaceOverwriteRepo) Tag(ctx context.Context, desc ocispec.Descriptor, reference string) error {
-	if err := r.fakeORASRepo.Tag(ctx, desc, reference); err != nil {
+func (r *lockRaceOverwriteRepo) PushReference(ctx context.Context, desc ocispec.Descriptor, body io.Reader, reference string) error {
+	if err := r.fakeORASRepo.PushReference(ctx, desc, body, reference); err != nil {
 		return err
 	}
 	if reference == r.lockTag {
