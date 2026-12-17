@@ -539,6 +539,10 @@ func copyManifestFromDescriptor(ctx context.Context, repo orasRepository, desc o
 	if err != nil {
 		return copyManifestData{}, err
 	}
+	return decodeCopyManifest(data, desc)
+}
+
+func decodeCopyManifest(data []byte, desc ocispec.Descriptor) (copyManifestData, error) {
 	var manifest ocispec.Manifest
 	if err := json.Unmarshal(data, &manifest); err != nil {
 		return copyManifestData{}, fmt.Errorf("decoding manifest %s: %w", desc.Digest, err)
@@ -553,7 +557,7 @@ func copyManifestFromDescriptor(ctx context.Context, repo orasRepository, desc o
 }
 
 // isCopyUnlockMarker reports whether data is exactly the empty marker
-// packLockManifest(ctx, "", 0, 0, "") writes for the workspace whose provider
+// prepareLock(ctx, "", 0, 0, "") writes for the workspace whose provider
 // tag suffix is id. Only this positive shape is skipped: permissive parsers
 // accept absent, null, or empty metadata as zero values, which would turn any
 // content under locked-*/unlocked-* into a tombstone.
@@ -596,7 +600,7 @@ func isEmptyJSONDescriptor(desc ocispec.Descriptor) bool {
 }
 
 // isUnlockMarkerLayers accepts only the content-free layer shape
-// PackManifestVersion1_1 produces when packLockManifest passes no layers: the
+// PackManifestVersion1_1 produces when prepareLock passes no layers: the
 // single empty JSON descriptor (or, for other packer versions, no layers).
 func isUnlockMarkerLayers(layers []ocispec.Descriptor) bool {
 	if len(layers) == 0 {
@@ -608,7 +612,7 @@ func isUnlockMarkerLayers(layers []ocispec.Descriptor) bool {
 	return isEmptyJSONDescriptor(layers[0])
 }
 
-// isZeroLockGeneration accepts only the generation object packLockManifest
+// isZeroLockGeneration accepts only the generation object prepareLock
 // produces for an empty marker: a JSON object whose sole key is generation:0.
 // Absent, null, empty, or extra keys (holder/lease) are rejected.
 func isZeroLockGeneration(raw string) bool {

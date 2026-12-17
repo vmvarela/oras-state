@@ -32,11 +32,11 @@ func (r *unlockVerificationRepo) Delete(ctx context.Context, desc ocispec.Descri
 	return r.deleteUnsupportedRepo.Delete(ctx, desc)
 }
 
-func (r *unlockVerificationRepo) Tag(ctx context.Context, desc ocispec.Descriptor, ref string) error {
+func (r *unlockVerificationRepo) PushReference(ctx context.Context, desc ocispec.Descriptor, body io.Reader, ref string) error {
 	if ref == r.lockTag {
 		r.tags++
 	}
-	err := r.deleteUnsupportedRepo.Tag(ctx, desc, ref)
+	err := r.deleteUnsupportedRepo.PushReference(ctx, desc, body, ref)
 	if err == nil && ref == r.lockTag {
 		r.marker, r.written = desc, true
 	}

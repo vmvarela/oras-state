@@ -30,7 +30,7 @@ type acquisitionRepo struct {
 }
 
 func (r *acquisitionRepo) Push(ctx context.Context, desc ocispec.Descriptor, content io.Reader) error {
-	if desc.MediaType != ocispec.MediaTypeImageManifest {
+	if desc.MediaType != ocispec.MediaTypeEmptyJSON {
 		return r.delegatingRepo.Push(ctx, desc, content)
 	}
 	r.packCalls++
@@ -43,7 +43,10 @@ func (r *acquisitionRepo) Push(ctx context.Context, desc ocispec.Descriptor, con
 	return r.delegatingRepo.Push(ctx, desc, content)
 }
 
-func (r *acquisitionRepo) Tag(ctx context.Context, desc ocispec.Descriptor, ref string) error {
+func (r *acquisitionRepo) PushReference(ctx context.Context, desc ocispec.Descriptor, body io.Reader, ref string) error {
+	if err := r.delegatingRepo.Push(ctx, desc, body); err != nil {
+		return err
+	}
 	if ref != r.lockTag {
 		return r.delegatingRepo.Tag(ctx, desc, ref)
 	}
@@ -182,7 +185,7 @@ func TestLock_Pack(t *testing.T) {
 				t.Errorf("error = %v, want cancellation", err)
 			}
 			if h.packCalls != tc.attempts {
-				t.Errorf("manifest push attempts = %d, want %d", h.packCalls, tc.attempts)
+				t.Errorf("config push attempts = %d, want %d", h.packCalls, tc.attempts)
 			}
 			wantTags := 0
 			if tc.success {

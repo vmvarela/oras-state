@@ -2,8 +2,7 @@
 // contracts: Get/GetVersion absent-vs-incomplete distinction, Put partial
 // publication and recovery, lock-cleanup failure surfacing, GHCR-fallback
 // CredentialFunc cancellation, Delete descriptor pinning across bounded
-// retries, and retagToUnlocked's no-blind-replay rule (the documented
-// pre-push-404 stale-intent window stays). Deterministic only: channel gates
+// retries, and retagToUnlocked's no-blind-replay rule. Deterministic only: channel gates
 // and counted calls, no sleeps to create races.
 package orasstate
 
@@ -987,8 +986,8 @@ type lockCleanupFailRepo struct {
 	deleteErr error
 }
 
-func (r *lockCleanupFailRepo) Tag(ctx context.Context, desc ocispec.Descriptor, reference string) error {
-	if err := r.delegatingRepo.Tag(ctx, desc, reference); err != nil {
+func (r *lockCleanupFailRepo) PushReference(ctx context.Context, desc ocispec.Descriptor, body io.Reader, reference string) error {
+	if err := r.delegatingRepo.PushReference(ctx, desc, body, reference); err != nil {
 		return err
 	}
 	if reference == r.lockTag {
@@ -1283,8 +1282,8 @@ type lockVanishRepo struct {
 	desc   ocispec.Descriptor
 }
 
-func (r *lockVanishRepo) Tag(ctx context.Context, desc ocispec.Descriptor, reference string) error {
-	if err := r.delegatingRepo.Tag(ctx, desc, reference); err != nil {
+func (r *lockVanishRepo) PushReference(ctx context.Context, desc ocispec.Descriptor, body io.Reader, reference string) error {
+	if err := r.delegatingRepo.PushReference(ctx, desc, body, reference); err != nil {
 		return err
 	}
 	if reference == r.lockTag {
@@ -1375,9 +1374,7 @@ func TestLock_CleanupIdempotentWhenLockAlreadyGone(t *testing.T) {
 	}
 }
 
-// tagNotFoundOnceRepo returns errdef.ErrNotFound for the FIRST Tag call of
-// its watched reference only (the pinned ORAS pre-push digest-GET 404) and
-// records the injection; other references are never counted or failed.
+// A direct PUT returning 404 must never be treated as a pre-push GET.
 type tagNotFoundOnceRepo struct {
 	delegatingRepo
 	watch string
@@ -1387,7 +1384,7 @@ type tagNotFoundOnceRepo struct {
 	injected404 bool
 }
 
-func (r *tagNotFoundOnceRepo) Tag(ctx context.Context, desc ocispec.Descriptor, reference string) error {
+func (r *tagNotFoundOnceRepo) PushReference(ctx context.Context, desc ocispec.Descriptor, body io.Reader, reference string) error {
 	r.mu.Lock()
 	matched := reference == r.watch
 	if matched {
@@ -1401,32 +1398,18 @@ func (r *tagNotFoundOnceRepo) Tag(ctx context.Context, desc ocispec.Descriptor, 
 	if inject {
 		return errdef.ErrNotFound
 	}
-	return r.delegatingRepo.Tag(ctx, desc, reference)
+	return r.delegatingRepo.PushReference(ctx, desc, body, reference)
 }
 
-// TestRetagToUnlocked_KeepsDocumentedPrePush404Window — the documented no-CAS
-// limit is preserved: the lock-marker write still retries the pre-push 404
-// (stale-intent window accepted; never described as CAS).
-func TestRetagToUnlocked_KeepsDocumentedPrePush404Window(t *testing.T) {
+func TestRetagToUnlocked_DoesNotReplayPut404(t *testing.T) {
 	ctx := context.Background()
-	fake := newFakeORASRepo()
-	c := newRemoteClient(&orasRepositoryClient{inner: fake}, "default")
-	hook := &tagNotFoundOnceRepo{delegatingRepo: delegatingRepo{inner: fake}, watch: c.lockTag}
-	wc := newRemoteClient(&orasRepositoryClient{inner: hook, repository: "example.com/test/repo"}, "default")
-
-	// Cold start: no lock tag; the marker write hits the pre-push 404 once
-	// and must still succeed on the bounded retry.
-	if err := wc.retagToUnlocked(ctx, "", false); err != nil {
-		t.Fatalf("retagToUnlocked: %v", err)
+	hook := &tagNotFoundOnceRepo{delegatingRepo: delegatingRepo{inner: newFakeORASRepo()}}
+	wc := newRemoteClient(&orasRepositoryClient{inner: hook}, "default")
+	hook.watch = wc.lockTag
+	if err := wc.retagToUnlocked(ctx, "", false); !errors.Is(err, errdef.ErrNotFound) {
+		t.Fatalf("expected PUT failure, got %v", err)
 	}
-	hook.mu.Lock()
-	calls := hook.watchCalls
-	injected := hook.injected404
-	hook.mu.Unlock()
-	if !injected {
-		t.Error("pre-push 404 was never injected for the watched lock tag; the test double did not fire")
-	}
-	if calls != 2 {
-		t.Errorf("watched lock-tag Tag calls = %d, want exactly 2 (one injected pre-push 404 + one retry; the documented stale-intent window)", calls)
+	if !hook.injected404 || hook.watchCalls != 1 {
+		t.Fatalf("expected a single failed PUT, got %d attempts", hook.watchCalls)
 	}
 }

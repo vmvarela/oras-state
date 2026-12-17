@@ -1257,9 +1257,9 @@ func (wc *workspaceClient) lock(ctx context.Context, info *LockInfo) (string, er
 		return "", err
 	}
 
-	// Packing pushes content by digest, not the mutable lock tag.
-	manifestDesc, err := retryWithResult(ctx, func(ctx context.Context) (ocispec.Descriptor, error) {
-		return wc.packLockManifest(ctx, string(infoBytes), newGeneration, leaseExpiry, info.ID)
+	// Only the empty config blob can be uploaded during preparation.
+	prepared, err := retryWithResult(ctx, func(ctx context.Context) (preparedLock, error) {
+		return wc.prepareLock(ctx, string(infoBytes), newGeneration, leaseExpiry, info.ID)
 	})
 	if err != nil {
 		return "", err
@@ -1268,7 +1268,8 @@ func (wc *workspaceClient) lock(ctx context.Context, info *LockInfo) (string, er
 		return "", fmt.Errorf("lock lease for tag %q expired before publication", wc.lockTag)
 	}
 
-	publishErr := wc.publishMutableTag(ctx, manifestDesc, wc.lockTag)
+	manifestDesc := prepared.desc
+	publishErr := wc.publishLock(ctx, prepared, wc.lockTag)
 	movedLock := func(held *ocispec.Manifest) error {
 		data, err := parseLockManifestData(held)
 		if err != nil {
@@ -1849,9 +1850,46 @@ func (wc *workspaceClient) publishCurrentState(ctx context.Context, layers []oci
 	return expected, nil
 }
 
-// packLockManifest builds a lock manifest. holderID doubles as the lock ID
-// annotation — the two are always the same value.
-func (wc *workspaceClient) packLockManifest(ctx context.Context, infoJSON string, generation, leaseExpiry int64, holderID string) (ocispec.Descriptor, error) {
+// Keep the exact ORAS-encoded manifest for a single tag-addressed PUT.
+// The descriptor is available even if the registry loses the response.
+type preparedLock struct {
+	desc ocispec.Descriptor
+	body []byte
+}
+
+type lockPacker struct {
+	orasRepository
+	body []byte
+}
+
+func (p *lockPacker) Push(ctx context.Context, d ocispec.Descriptor, r io.Reader) error {
+	if d.MediaType != ocispec.MediaTypeImageManifest {
+		return p.orasRepository.Push(ctx, d, r)
+	}
+	data, err := io.ReadAll(io.LimitReader(r, maxManifestSize+1))
+	if err != nil {
+		return err
+	}
+	if int64(len(data)) > maxManifestSize {
+		return fmt.Errorf("lock manifest exceeds %d bytes", maxManifestSize)
+	}
+	p.body = data
+	return nil
+}
+
+// Never retry a mutable PUT. A 404 here is a PUT failure, not a pre-push GET.
+func (wc *workspaceClient) publishLock(ctx context.Context, m preparedLock, tag string) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	err := wc.client.repoClient.inner.PushReference(ctx, m.desc, bytes.NewReader(m.body), tag)
+	if err != nil && isTransientError(err) {
+		return wc.observeMutableTag(ctx, m.desc, tag, err)
+	}
+	return err
+}
+
+func (wc *workspaceClient) prepareLock(ctx context.Context, infoJSON string, generation, leaseExpiry int64, holderID string) (preparedLock, error) {
 	lockData := lockManifestData{
 		Generation:  generation,
 		LeaseExpiry: leaseExpiry,
@@ -1859,10 +1897,11 @@ func (wc *workspaceClient) packLockManifest(ctx context.Context, infoJSON string
 	}
 	lockDataJSON, err := json.Marshal(lockData)
 	if err != nil {
-		return ocispec.Descriptor{}, fmt.Errorf("failed to marshal lock metadata: %w", err)
+		return preparedLock{}, fmt.Errorf("failed to marshal lock metadata: %w", err)
 	}
 
-	return oras.PackManifest(ctx, wc.client.repoClient.inner, oras.PackManifestVersion1_1, artifactTypeLock, oras.PackManifestOptions{
+	p := &lockPacker{orasRepository: wc.client.repoClient.inner}
+	desc, err := oras.PackManifest(ctx, p, oras.PackManifestVersion1_1, artifactTypeLock, oras.PackManifestOptions{
 		ManifestAnnotations: map[string]string{
 			annotationWorkspace: wc.stateID,
 			annotationLockID:    holderID,
@@ -1870,6 +1909,13 @@ func (wc *workspaceClient) packLockManifest(ctx context.Context, infoJSON string
 			annotationLockGen:   string(lockDataJSON),
 		},
 	})
+	if err != nil {
+		return preparedLock{}, err
+	}
+	if int64(len(p.body)) != desc.Size || len(p.body) == 0 {
+		return preparedLock{}, errors.New("missing or incomplete lock manifest")
+	}
+	return preparedLock{desc, p.body}, nil
 }
 
 func (wc *workspaceClient) versionTagFor(version int) string {
@@ -2143,11 +2189,11 @@ func (wc *workspaceClient) deleteDigestWithFallback(ctx context.Context, desc oc
 			// target tag (for example wsmeta-* when resetting or deleting the
 			// sole workspace in a package) is no longer the last tagged
 			// version, then retry the delete.
-			anchorDesc, anchorErr := wc.ensureUnlockedMarker(ctx)
+			anchor, anchorErr := wc.ensureUnlockedMarker(ctx)
 			if anchorErr != nil {
 				return fmt.Errorf("registry does not support manifest deletion and GHCR API fallback failed for %q: %w (unlock anchor publish failed: %v)", fallbackTag, ghErr, anchorErr)
 			}
-			if anchorDesc.Digest != desc.Digest {
+			if anchor.desc.Digest != desc.Digest {
 				ghErr = tryDeleteGHCRTagCached(ctx, wc.client.repoClient, fallbackTag, desc.Digest.String(), wc.ghcrCache)
 				if isGHCRDeleteBadRequest(ghErr) {
 					// The Packages backend can need a moment to observe the
@@ -2206,19 +2252,21 @@ func (wc *workspaceClient) clearLock(ctx context.Context, desc ocispec.Descripto
 	return wc.retagToUnlocked(ctx, desc.Digest.String(), allowStaleRead)
 }
 
-func (wc *workspaceClient) ensureUnlockedMarker(ctx context.Context) (ocispec.Descriptor, error) {
+func (wc *workspaceClient) ensureUnlockedMarker(ctx context.Context) (preparedLock, error) {
 	existing, resolveErr := retryWithResult(ctx, func(ctx context.Context) (ocispec.Descriptor, error) {
 		return wc.client.repoClient.inner.Resolve(ctx, wc.unlockedTag)
 	})
 	if resolveErr != nil && !isNotFound(resolveErr) {
-		return ocispec.Descriptor{}, resolveErr
+		return preparedLock{}, resolveErr
 	}
-	if resolveErr == nil && wc.holdsUnlockMarker(ctx, existing) {
-		return existing, nil
+	if resolveErr == nil {
+		if body, ok := wc.unlockMarkerBytes(ctx, existing); ok {
+			return preparedLock{existing, body}, nil
+		}
 	}
-	desc, err := wc.packLockManifest(ctx, "", 0, 0, "")
+	marker, err := wc.prepareLock(ctx, "", 0, 0, "")
 	if err != nil {
-		return ocispec.Descriptor{}, err
+		return preparedLock{}, err
 	}
 	if resolveErr == nil {
 		// Releases before v0.3.1 reused whatever content sat under the
@@ -2226,24 +2274,26 @@ func (wc *workspaceClient) ensureUnlockedMarker(ctx context.Context) (ocispec.De
 		// written by an older release can hold a tombstone this build rejects.
 		// Repair the tag instead of blocking every future unlock: only the
 		// unlocked-* tombstone is overwritten, never state or a live lock, and
-		// the replacement is the same canonical bytes for every writer, so a
-		// plain Tag converges instead of racing.
+		// every writer publishes an empty marker for this workspace.
 		slog.Warn("repairing invalid unlocked marker", "workspace", wc.stateID, "tag", wc.unlockedTag)
 	}
-	if err := tagPrePushNotFoundRetry(ctx, wc.client.repoClient.inner, desc, wc.unlockedTag); err != nil {
-		return ocispec.Descriptor{}, err
+	if err := wc.publishLock(ctx, marker, wc.unlockedTag); err != nil {
+		return preparedLock{}, err
 	}
-	return desc, nil
+	return marker, nil
 }
 
-// holdsUnlockMarker reports whether desc is the empty unlock tombstone this
-// build writes. Unreadable content counts as invalid so it gets repaired.
-func (wc *workspaceClient) holdsUnlockMarker(ctx context.Context, desc ocispec.Descriptor) bool {
-	data, err := copyManifestFromDescriptor(ctx, wc.client.repoClient.inner, desc)
+// Reuse only the verified bytes, never a re-encoded marker.
+func (wc *workspaceClient) unlockMarkerBytes(ctx context.Context, desc ocispec.Descriptor) ([]byte, bool) {
+	body, err := fetchManifestBytes(ctx, wc.client.repoClient.inner, desc)
 	if err != nil {
-		return false
+		return nil, false
 	}
-	return wc.client.isCopyUnlockMarker(data, strings.TrimPrefix(wc.unlockedTag, unlockedTagPrefix))
+	data, err := decodeCopyManifest(body, desc)
+	if err != nil {
+		return nil, false
+	}
+	return body, wc.client.isCopyUnlockMarker(data, strings.TrimPrefix(wc.unlockedTag, unlockedTagPrefix))
 }
 
 // retagToUnlocked points the lock tag at the "unlocked-" marker manifest, for
@@ -2253,7 +2303,7 @@ func (wc *workspaceClient) holdsUnlockMarker(ctx context.Context, desc ocispec.D
 // does NOT eliminate the residual last-writer-wins window (OCI tags have no
 // CAS); the read-back in verifyUnlockedMarker remains the race detector.
 func (wc *workspaceClient) retagToUnlocked(ctx context.Context, expectedDigest string, allowStaleRead bool) error {
-	desc, err := wc.ensureUnlockedMarker(ctx)
+	marker, err := wc.ensureUnlockedMarker(ctx)
 	if err != nil {
 		return err
 	}
@@ -2269,15 +2319,11 @@ func (wc *workspaceClient) retagToUnlocked(ctx context.Context, expectedDigest s
 		return fmt.Errorf("lock tag %q changed before retag to unlocked (another holder may have re-locked)", wc.lockTag)
 	}
 
-	// The lock-marker write goes through publishMutableTag: a transient
-	// (response-lost or failed) result is OBSERVED, never blindly re-applied —
-	// a retried marker PUT could overwrite a rival that re-locked in the gap.
-	// The documented no-CAS limit is unchanged: the pre-push digest-GET 404
-	// inside tagPrePushNotFoundRetry keeps its bounded, stale-intent retry.
-	if err := wc.publishMutableTag(ctx, desc, wc.lockTag); err != nil {
+	// No intervening digest GET between the preflight and the marker PUT.
+	if err := wc.publishLock(ctx, marker, wc.lockTag); err != nil {
 		return err
 	}
-	return wc.verifyUnlockedMarker(ctx, desc, expectedDigest, allowStaleRead && preflightErr == nil && expectedDigest != "")
+	return wc.verifyUnlockedMarker(ctx, marker.desc, expectedDigest, allowStaleRead && preflightErr == nil && expectedDigest != "")
 }
 
 func (wc *workspaceClient) verifyUnlockedMarker(ctx context.Context, marker ocispec.Descriptor, previousDigest string, allowStaleRead bool) error {
