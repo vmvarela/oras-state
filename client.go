@@ -2317,14 +2317,21 @@ func (wc *workspaceClient) fetchManifestWithDesc(ctx context.Context, reference 
 	return m, desc, nil
 }
 
+func checkManifestDescriptor(desc ocispec.Descriptor) error {
+	if err := desc.Digest.Validate(); err != nil {
+		return fmt.Errorf("invalid manifest digest %q: %w", desc.Digest, err)
+	}
+	if desc.Size > maxManifestSize {
+		return fmt.Errorf("manifest %s size %d exceeds maximum allowed size of %d bytes", desc.Digest, desc.Size, maxManifestSize)
+	}
+	return nil
+}
+
 // fetchManifestBytes reads a manifest by an ALREADY-RESOLVED descriptor with
 // bounded size and SHA-256 digest verification. It never resolves a tag.
 func fetchManifestBytes(ctx context.Context, repo orasRepository, desc ocispec.Descriptor) ([]byte, error) {
-	if err := desc.Digest.Validate(); err != nil {
-		return nil, fmt.Errorf("invalid manifest digest %q: %w", desc.Digest, err)
-	}
-	if desc.Size > maxManifestSize {
-		return nil, fmt.Errorf("manifest %s size %d exceeds maximum allowed size of %d bytes", desc.Digest, desc.Size, maxManifestSize)
+	if err := checkManifestDescriptor(desc); err != nil {
+		return nil, err
 	}
 	rc, err := repo.Fetch(ctx, desc)
 	if err != nil {
@@ -2332,6 +2339,10 @@ func fetchManifestBytes(ctx context.Context, repo orasRepository, desc ocispec.D
 	}
 	defer func() { _ = rc.Close() }()
 
+	return readManifestBytes(rc, desc)
+}
+
+func readManifestBytes(rc io.Reader, desc ocispec.Descriptor) ([]byte, error) {
 	verifier := desc.Digest.Verifier()
 	data, err := io.ReadAll(io.LimitReader(io.TeeReader(rc, verifier), maxManifestSize+1))
 	if err != nil {
@@ -2357,6 +2368,10 @@ func fetchDecodedManifest(ctx context.Context, repo orasRepository, desc ocispec
 		}
 		return ocispec.Manifest{}, err
 	}
+	return decodeManifest(data, desc, reference)
+}
+
+func decodeManifest(data []byte, desc ocispec.Descriptor, reference string) (ocispec.Manifest, error) {
 	var m ocispec.Manifest
 	if err := json.Unmarshal(data, &m); err != nil {
 		label := desc.Digest.String()

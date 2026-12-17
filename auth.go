@@ -411,5 +411,15 @@ type userAgentRoundTripper struct {
 func (u *userAgentRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	req = req.Clone(req.Context())
 	req.Header.Set("User-Agent", u.userAgent)
-	return u.next.RoundTrip(req)
+	resp, err := u.next.RoundTrip(req)
+	// ORAS can derive a missing digest from the body itself. Require a
+	// registry digest for the shortcut, otherwise resolve it separately.
+	// Ignore unrelated requests (e.g. the auth challenge's token exchange).
+	if err == nil && resp.StatusCode == http.StatusOK && req.Context().Value(preflightKey{}) != nil &&
+		req.Method == http.MethodGet && strings.Contains(req.URL.Path, "/manifests/") &&
+		(resp.Header.Get("Docker-Content-Digest") == "" || resp.ContentLength < 0) {
+		_ = resp.Body.Close()
+		return nil, errNeedResolve
+	}
+	return resp, err
 }
