@@ -55,6 +55,32 @@ Live validation: Zot exercises concurrent writers (`TestZotIntegration_MutableTa
 
 Transport selection (`CAFile`, `TLSSkipVerify`) and HTTP client construction are unit-tested; no live registry suite exercises custom CAs yet. Registries exposed over TLS with a private CA are expected to work through `Config.CAFile`.
 
+## Upgrades and rollbacks
+
+The state compatibility job runs on pull requests, pushes to master and manual
+Test runs. It discovers stable Git tags matching `vX.Y.Z` at checkout. Each new
+stable tag joins the next run automatically. The job builds the same small
+driver against the working tree and against each tag with its own Go module.
+
+Each case uses a separate repository on a disposable Zot registry. The tagged
+version writes serial 1, the candidate reads it and writes serial 2, the tagged
+version reads that and writes serial 3, then the candidate reopens it. Writers
+take and release the lock. The candidate uses `PutLocked` when available.
+The driver compares exact state bytes and retained revisions where supported.
+
+Each tag runs eight combinations of hashed or legacy layout, plain or gzip
+layers, and history off or on. Settings stay fixed within each case. This checks
+sequential handoffs. It does not cover changing layouts, concurrent writers,
+Terraform schema migrations or registry-specific behavior outside Zot.
+
+Run from a trusted checkout with all release tags, Git, tar and Docker. Set
+`TF_ORAS_ZOT_BINARY` to an absolute Zot executable path to use native Zot.
+
+```sh
+git fetch --tags
+TF_ORAS_COMPAT_TEST=1 go test -count=1 -parallel 4 -timeout 15m -v -run '^TestReleaseCompatibility$' .
+```
+
 ## Running the suites
 
 ```sh
