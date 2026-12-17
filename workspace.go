@@ -2,11 +2,13 @@ package orasstate
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"slices"
 	"strings"
 
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+	"github.com/oras-project/oras-go/v3/registry"
 	orasProperties "github.com/oras-project/oras-go/v3/registry/remote/properties"
 	"golang.org/x/sync/errgroup"
 )
@@ -147,7 +149,7 @@ func (wc *workspaceClient) checkWorkspace(ctx context.Context) (workspaceObserva
 	g.SetLimit(10)
 	for _, tag := range identityTags {
 		g.Go(func() error {
-			name, manifest, err := workspaceIdentityFromTag(gctx, wc.client.repoClient, tag)
+			manifest, err := preflightManifest(gctx, wc.client.repoClient.inner, tag)
 			if isNotFound(err) && !isMissingContent(err) {
 				// Concurrent deletion: no object remains to inspect.
 				return nil
@@ -155,8 +157,8 @@ func (wc *workspaceClient) checkWorkspace(ctx context.Context) (workspaceObserva
 			if err != nil {
 				return err
 			}
-			if name != wc.stateID {
-				return fmt.Errorf("workspace identity mismatch at tag %q; stop writers and restore verified metadata", tag)
+			if err := validateWorkspaceManifest(manifest, tag, wc.stateID); err != nil {
+				return err
 			}
 			// Only the state goroutine writes obs.stateManifest; g.Wait
 			// orders it before any caller reads the observation.
@@ -170,4 +172,36 @@ func (wc *workspaceClient) checkWorkspace(ctx context.Context) (workspaceObserva
 		return obs, err
 	}
 	return obs, nil
+}
+
+// Only preflight reads can use the tag GET shortcut. In particular, keep
+// digest-pinned reads and the lock protocol on their original paths.
+type preflightKey struct{}
+
+var errNeedResolve = errors.New("manifest GET requires descriptor resolution")
+
+func preflightManifest(ctx context.Context, repo orasRepository, tag string) (ocispec.Manifest, error) {
+	if f, ok := repo.(registry.ReferenceFetcher); ok {
+		m, err := retryWithResult(ctx, func(ctx context.Context) (ocispec.Manifest, error) {
+			desc, rc, err := f.FetchReference(context.WithValue(ctx, preflightKey{}, true), tag)
+			if err != nil {
+				return ocispec.Manifest{}, err
+			}
+			defer func() { _ = rc.Close() }()
+			if err := checkManifestDescriptor(desc); err != nil {
+				return ocispec.Manifest{}, err
+			}
+			data, err := readManifestBytes(rc, desc)
+			if err != nil {
+				return ocispec.Manifest{}, err
+			}
+			return decodeManifest(data, desc, tag)
+		})
+		// A GET 404 alone cannot distinguish deletion from missing content.
+		if !isNotFound(err) && !errors.Is(err, errNeedResolve) {
+			return m, err
+		}
+	}
+	m, _, err := resolveAndFetchManifest(ctx, repo, tag)
+	return m, err
 }
