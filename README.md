@@ -59,7 +59,9 @@ A marker without current state is an error, not an empty workspace.
 A tag that resolves but has missing manifest or layer content is also an error, including in the legacy layout.
 `Get` uses the manifest it checked up front, so it can return that revision even if the tag moves before it reads the blob.
 
-`Put` does not take a lock for you. For a read–modify–write, acquire the lock before reading and check ownership just before publishing.
+`Put` does not take a lock for you. For a read–modify–write, acquire the lock before reading and pass its ID to `PutLocked`.
+`PutLocked` shares a single workspace check across verification and writing. It reads the lock before writing and again after staging the data, before publishing the current state.
+If the second check fails, staged content and a first-use recovery marker may remain. The final check and publication are separate requests, so callers must still coordinate writers.
 Save this helper as `update.go` alongside `main.go` and call it from your adapter with a unique operation ID and a function that computes the next state. It keeps any `Unlock` error even when the update fails.
 
 ```go
@@ -88,10 +90,7 @@ func updateState(ctx context.Context, client *orasstate.Client, workspace, opera
 	if err != nil {
 		return err
 	}
-	if err := client.VerifyLock(ctx, workspace, lockID); err != nil {
-		return err
-	}
-	return client.Put(ctx, workspace, next)
+	return client.PutLocked(ctx, workspace, lockID, next)
 }
 ```
 

@@ -488,12 +488,34 @@ func (wc *workspaceClient) fetchStateLayer(ctx context.Context, reference string
 // overwrote a rival's newer state because ownership is verified only once,
 // before the first Put.
 func (c *Client) Put(ctx context.Context, stateID string, data []byte) error {
+	return c.putState(ctx, stateID, "", data)
+}
+
+// PutLocked writes state under a lock already held by the caller. It checks
+// ownership and the stored lease before any write and again after preparing
+// the layer and optional history manifest, before publishing current state.
+// It neither acquires nor releases the lock. A lost lock may leave staged
+// content or a first-use recovery marker. OCI tags do not provide CAS, so the
+// last check cannot prevent a competing writer from racing publication.
+func (c *Client) PutLocked(ctx context.Context, stateID, lockID string, data []byte) error {
+	if lockID == "" {
+		return errors.New("lock ID is required")
+	}
+	return c.putState(ctx, stateID, lockID, data)
+}
+
+func (c *Client) putState(ctx context.Context, stateID, lockID string, data []byte) error {
 	ctx, cancel := c.opContext(ctx)
 	defer cancel()
 	wc := newWorkspaceClient(c, stateID)
-	obs, err := wc.checkWorkspace(ctx)
+	obs, err := wc.checkWorkspaceTags(ctx, lockID != "")
 	if err != nil {
 		return err
+	}
+	if lockID != "" {
+		if err := wc.verifyLock(ctx, lockID); err != nil {
+			return err
+		}
 	}
 	// Local validation runs before any write, so an invalid request never
 	// leaves a marker behind.
@@ -509,10 +531,14 @@ func (c *Client) Put(ctx context.Context, stateID string, data []byte) error {
 			return err
 		}
 	}
-	return wc.put(ctx, data)
+	return wc.publishState(ctx, data, lockID)
 }
 
 func (wc *workspaceClient) put(ctx context.Context, state []byte) error {
+	return wc.publishState(ctx, state, "")
+}
+
+func (wc *workspaceClient) publishState(ctx context.Context, state []byte, lockID string) error {
 	stateToPush := state
 	layerMediaType := mediaTypeStateLayer
 
@@ -598,6 +624,13 @@ func (wc *workspaceClient) put(ctx context.Context, state []byte) error {
 			return wc.packStateManifestAnnotated(ctx, []ocispec.Descriptor{layerDesc}, historyAnnotations)
 		})
 		if err != nil {
+			return err
+		}
+	}
+
+	// Uploads and history preparation can outlast the lease.
+	if lockID != "" {
+		if err := wc.verifyLock(ctx, lockID); err != nil {
 			return err
 		}
 	}
@@ -1182,7 +1215,7 @@ func (c *Client) Lock(ctx context.Context, stateID string, info LockInfo) (strin
 	ctx, cancel := c.opContext(ctx)
 	defer cancel()
 	wc := newWorkspaceClient(c, stateID)
-	obs, err := wc.checkWorkspace(ctx)
+	obs, err := wc.checkBeforeLockRead(ctx)
 	if err != nil {
 		return "", err
 	}
@@ -1421,7 +1454,7 @@ func (c *Client) Unlock(ctx context.Context, stateID, lockID string) error {
 	ctx, cancel := c.opContext(ctx)
 	defer cancel()
 	wc := newWorkspaceClient(c, stateID)
-	if _, err := wc.checkWorkspace(ctx); err != nil {
+	if _, err := wc.checkBeforeLockRead(ctx); err != nil {
 		return err
 	}
 	return wc.unlock(ctx, lockID)
@@ -1442,7 +1475,7 @@ func (c *Client) VerifyLock(ctx context.Context, stateID, lockID string) error {
 	ctx, cancel := c.opContext(ctx)
 	defer cancel()
 	wc := newWorkspaceClient(c, stateID)
-	if _, err := wc.checkWorkspace(ctx); err != nil {
+	if _, err := wc.checkBeforeLockRead(ctx); err != nil {
 		return err
 	}
 	return wc.verifyLock(ctx, lockID)

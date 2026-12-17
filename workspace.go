@@ -107,6 +107,17 @@ type workspaceObservation struct {
 // When several fail, the first to return is reported: the sequential
 // short-circuit is lost, but the cost stays bounded at three reads.
 func (wc *workspaceClient) checkWorkspace(ctx context.Context) (workspaceObservation, error) {
+	return wc.checkWorkspaceTags(ctx, false)
+}
+
+// checkBeforeLockRead is only for paths that unconditionally fetch and
+// validate the lock themselves before any mutation. Keep the final fresh
+// read, including when the listing omitted the tag.
+func (wc *workspaceClient) checkBeforeLockRead(ctx context.Context) (workspaceObservation, error) {
+	return wc.checkWorkspaceTags(ctx, true)
+}
+
+func (wc *workspaceClient) checkWorkspaceTags(ctx context.Context, deferLockRead bool) (workspaceObservation, error) {
 	if wc.client.config.WorkspaceLayout == WorkspaceLayoutLegacy {
 		return wc.checkLegacyWorkspace(ctx)
 	}
@@ -132,7 +143,11 @@ func (wc *workspaceClient) checkWorkspace(ctx context.Context) (workspaceObserva
 		case wc.markerTag:
 			obs.markerPresent = true
 			continue
-		case wc.lockTag, wc.unlockedTag:
+		case wc.lockTag:
+			if deferLockRead {
+				continue
+			}
+		case wc.unlockedTag:
 		default:
 			continue
 		}
