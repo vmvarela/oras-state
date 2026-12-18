@@ -174,6 +174,7 @@ func TestLockDirectHTTP_GHCR(t *testing.T) {
 	wc = newTagRetryRepo(t, srv)
 	wc.client.repoClient.repository = "ghcr.io/test/repo"
 	wc.client.config.LockStabilityDelay = time.Millisecond
+	wc.update = &updateGuard{}
 	start := len(s.requests())
 	if _, err := wc.acquire(t.Context(), LockInfo{ID: "second"}); err != nil {
 		t.Fatal(err)
@@ -191,6 +192,43 @@ func TestLockDirectHTTP_GHCR(t *testing.T) {
 	}
 	if err := wc.verifyLock(t.Context(), "second"); err != nil {
 		t.Fatal(err)
+	}
+	start = len(s.requests())
+	if err := wc.unlock(t.Context(), "second"); err != nil {
+		t.Fatal(err)
+	}
+	want = []tagRetryReq{
+		{http.MethodGet, wc.unlockedTag},
+		{http.MethodHead, wc.lockTag},
+		{http.MethodPut, wc.lockTag},
+		{http.MethodHead, wc.lockTag},
+	}
+	if reqs := s.requests()[start:]; !slices.Equal(reqs, want) {
+		t.Fatalf("update cleanup = %v, want %v", reqs, want)
+	}
+	// Replaying cleanup against a different generation must fail even
+	// when the replacement holder reuses our ID.
+	replacement, err := wc.prepareLock(t.Context(), `{"ID":"second"}`, 77, 0, "second")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wc.publishLock(t.Context(), replacement, wc.lockTag); err != nil {
+		t.Fatal(err)
+	}
+	start = len(s.requests())
+	if err := wc.unlock(t.Context(), "second"); err == nil {
+		t.Fatal("accepted a replacement lock")
+	}
+	s.mu.Lock()
+	delete(s.tags, wc.lockTag)
+	s.mu.Unlock()
+	if err := wc.unlock(t.Context(), "second"); err != nil {
+		t.Fatalf("missing lock: %v", err)
+	}
+	for _, req := range s.requests()[start:] {
+		if req.Method == http.MethodPut {
+			t.Fatal("cleanup replaced or recreated the lock")
+		}
 	}
 }
 

@@ -139,3 +139,14 @@ operation, skipping the unsupported manifest DELETE. A listed lock tag is
 read directly even by a fresh client. An omitted tag still gets a fresh
 lookup. Other registries retain DELETE with a 405 fallback. State and
 history deletion are unchanged.
+
+Within one GHCR Update, an observed state or verified lock referencing the
+standard empty OCI config lets the lock packer reuse that immutable blob
+for both config and layer. The packer supplies canonical descriptors.
+First use without a known reference still checks the blob through ORAS.
+
+If a listed unlock marker can be read and validated directly, Update
+compares the live lock digest to the one pinned at acquisition immediately
+before retagging. It still checks the result afterward. A different digest
+aborts cleanup even if the holder ID matches. A missing lock is left alone.
+Standalone Unlock still reads the owner from the manifest.

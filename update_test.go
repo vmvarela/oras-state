@@ -206,3 +206,59 @@ func TestUpdateRejectsIncompleteState(t *testing.T) {
 		t.Fatal("lock leaked")
 	}
 }
+
+type configProbeRepo struct {
+	delegatingRepo
+	probes int
+}
+
+func (r *configProbeRepo) Exists(ctx context.Context, d ocispec.Descriptor) (bool, error) {
+	if isEmptyJSONDescriptor(d) {
+		r.probes++
+	}
+	return r.delegatingRepo.Exists(ctx, d)
+}
+
+func TestUpdateLockEmptyBlobReuse(t *testing.T) {
+	for _, tc := range []struct {
+		registry string
+		known    bool
+		want     int
+	}{
+		{"ghcr.io", true, 0},
+		{"ghcr.io", false, 1},
+		{"ghcr.io.example.org", true, 1},
+	} {
+		r := &configProbeRepo{delegatingRepo: delegatingRepo{inner: newFakeORASRepo()}}
+		c := newTestClient(&orasRepositoryClient{repository: tc.registry + "/org/test", inner: r})
+		t.Cleanup(func() { c.Close() })
+		wc := newWorkspaceClient(c, "dev")
+		wc.update = &updateGuard{}
+		if tc.known {
+			if err := c.Put(t.Context(), "dev", []byte("existing")); err != nil {
+				t.Fatal(err)
+			}
+			obs, err := wc.checkBeforeLockRead(t.Context())
+			if err != nil {
+				t.Fatal(err)
+			}
+			wc.update.hint = obs
+			obs.stateManifest.Config.Annotations = map[string]string{"untrusted": "ignore"}
+		}
+		r.probes = 0
+		m, err := wc.prepareLock(t.Context(), `{"ID":"mine"}`, 1, 0, "mine")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.probes != tc.want {
+			t.Fatalf("%s known=%v probes=%d want %d", tc.registry, tc.known, r.probes, tc.want)
+		}
+		manifest, err := decodeManifest(m.body, m.desc, wc.lockTag)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !isEmptyJSONDescriptor(manifest.Config) || len(manifest.Config.Annotations) != 0 || len(manifest.Layers) != 1 || !isEmptyJSONDescriptor(manifest.Layers[0]) {
+			t.Fatal("unexpected empty config or layer")
+		}
+	}
+}
