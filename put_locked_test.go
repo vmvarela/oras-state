@@ -137,3 +137,83 @@ func TestPutLockedRechecksAfterStaging(t *testing.T) {
 		})
 	}
 }
+
+// Neither read can complete until the other starts. The second lock
+// verification after staging passes through without waiting.
+type overlappingReadsRepo struct {
+	*lockedWriteRepo
+	markerTag                  string
+	lockStarted, markerStarted chan struct{}
+}
+
+func (r *overlappingReadsRepo) Resolve(ctx context.Context, ref string) (ocispec.Descriptor, error) {
+	var wait chan struct{}
+	switch ref {
+	case r.lockTag:
+		if r.lockReads.Load() == 0 {
+			close(r.lockStarted)
+			wait = r.markerStarted
+		}
+	case r.markerTag:
+		close(r.markerStarted)
+		wait = r.lockStarted
+	}
+	if wait != nil {
+		select {
+		case <-wait:
+		case <-ctx.Done():
+			return ocispec.Descriptor{}, ctx.Err()
+		}
+	}
+	return r.lockedWriteRepo.Resolve(ctx, ref)
+}
+
+func TestPutLockedOverlapsMarkerAndOwnership(t *testing.T) {
+	c, wc, r := lockedFixture(t, WorkspaceLayoutHashed)
+	if err := c.Put(t.Context(), "dev", []byte("old")); err != nil {
+		t.Fatal(err)
+	}
+	r.lockReads.Store(0)
+	c.repoClient.inner = &overlappingReadsRepo{r, wc.markerTag, make(chan struct{}), make(chan struct{})}
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	if err := c.PutLocked(ctx, "dev", "mine", []byte("new")); err != nil {
+		t.Fatal(err)
+	}
+	if got := r.lockReads.Load(); got != 2 {
+		t.Fatalf("lock reads = %d, want 2", got)
+	}
+}
+
+func TestLockedWriteChecksBeforeMutation(t *testing.T) {
+	for _, mode := range []string{"lost-lock", "missing-marker-and-lost-lock", "invalid-marker"} {
+		t.Run(mode, func(t *testing.T) {
+			c, wc, r := lockedFixture(t, WorkspaceLayoutHashed)
+			ctx := t.Context()
+			if err := c.Put(ctx, "dev", []byte("old")); err != nil {
+				t.Fatal(err)
+			}
+			obs, err := wc.checkBeforeLockRead(ctx)
+			if err != nil {
+				t.Fatal(err)
+			}
+			id := "rival"
+			switch mode {
+			case "missing-marker-and-lost-lock":
+				delete(r.inner.tags, wc.markerTag)
+			case "invalid-marker":
+				id = "mine"
+				r.inner.tags[wc.markerTag] = r.inner.tags[wc.stateTag]
+			}
+			before := len(r.inner.blobs)
+			marker := r.inner.tags[wc.markerTag]
+			state := r.inner.tags[wc.stateTag]
+			if err := wc.writeChecked(ctx, obs, id, []byte("new")); err == nil {
+				t.Fatal("accepted invalid write")
+			}
+			if len(r.inner.blobs) != before || marker.Digest != r.inner.tags[wc.markerTag].Digest || state.Digest != r.inner.tags[wc.stateTag].Digest {
+				t.Fatal("failed preflight mutated the repository")
+			}
+		})
+	}
+}
