@@ -27,6 +27,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/vmvarela/oras-state/internal/phasetrace"
+
 	specs "github.com/opencontainers/image-spec/specs-go"
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	oras "github.com/oras-project/oras-go/v3"
@@ -1456,11 +1458,15 @@ func (wc *workspaceClient) lock(ctx context.Context, info *LockInfo) (string, er
 	defer timer.Stop()
 	if wc.update != nil {
 		wc.prefetchUpdate(ctx, delay)
+		phasetrace.Set(ctx, "wait")
 	}
 	select {
 	case <-ctx.Done():
 		return "", failVerification(ctx.Err())
 	case <-timer.C:
+		if wc.update != nil {
+			phasetrace.Set(ctx, "lock")
+		}
 	}
 
 	// A different digest is not ours to clear. After an ambiguous publish,

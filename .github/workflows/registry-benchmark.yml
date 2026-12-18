@@ -40,4 +40,9 @@ jobs:
         run: |
           set -euo pipefail
           "$RUNNER_TEMP/registry-comparison" -test.v -test.timeout=25m -test.run '^TestRegistryLive$' | tee "$RUNNER_TEMP/results"
-          grep 'RESULT bytes=' "$RUNNER_TEMP/results" >> "$GITHUB_STEP_SUMMARY"
+          {
+            echo '### Results and cycle phases (microseconds for PHASE)'
+            echo '```text'
+            grep -E 'RESULT bytes=|PHASE bytes=[0-9]+ case=(git|oci)-cycle ' "$RUNNER_TEMP/results"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"

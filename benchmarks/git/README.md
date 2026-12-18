@@ -75,3 +75,24 @@ both equal the maximum and should be treated as descriptive only.
 
 Use `BENCH_LOCAL=1 go test -count=1 -run '^TestRegistrySmoke$' -v` in this
 directory with Zot on PATH for a local check without GitHub credentials.
+
+## Reading the registry trace
+
+Set `BENCH_TRACE=1` for the local smoke test. The live workflow enables it
+and includes RESULT and cycle PHASE rows in the job summary. Full logs include
+the following records.
+
+- RESULT keeps the existing percentiles and median HTTP round trips per
+  sample. Both Git and OCI count client transport calls, including redirects.
+- PHASE reports elapsed microseconds per sample. The first observation of
+  each case is marked `first`, subsequent observations `later`. Setup and
+  validation already ran, so the first cycle can reuse connections.
+  Lock time excludes speculative prefetch and the remaining stability wait.
+  OCI verify covers the pre-write check. Write includes final checks during
+  publication. Git read includes the byte comparison.
+- REQUEST records the phase at request start, offset from sample start,
+  time to headers and total elapsed time to EOF, early close or error.
+  Body time includes caller processing between reads. An ERR status means
+  there were no response headers. Parallel requests can overlap.
+- TRACE aggregates counts by case, method, endpoint category and status.
+  Only fixed endpoint labels are emitted, including /other for unknown paths.

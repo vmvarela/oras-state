@@ -3,7 +3,6 @@ package compare
 import (
 	"bytes"
 	"context"
-	"fmt"
 	"math/rand/v2"
 	"net/http"
 	"os"
@@ -12,63 +11,19 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
-	"sync"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	gitclient "github.com/go-git/go-git/v5/plumbing/transport/client"
+	githttp "github.com/go-git/go-git/v5/plumbing/transport/http"
+
 	oras "github.com/vmvarela/oras-state"
+	"github.com/vmvarela/oras-state/internal/phasetrace"
 )
 
 const project = "vmvarela/oras-state"
-
-var digestRE = regexp.MustCompile(`sha256:[0-9a-fA-F]+`)
-
-type traceKey struct {
-	caseName, method, path string
-	status                 int
-}
-
-type tracer struct {
-	mu          sync.Mutex
-	currentCase string
-	counts      map[traceKey]int
-}
-
-type tracingTransport struct {
-	http.RoundTripper
-	tracer *tracer
-}
-
-func (t tracingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	resp, err := t.RoundTripper.RoundTrip(req)
-	status := 0
-	if err == nil {
-		status = resp.StatusCode
-	}
-	t.tracer.mu.Lock()
-	t.tracer.counts[traceKey{t.tracer.currentCase, req.Method, digestRE.ReplaceAllString(req.URL.Path, "<digest>"), status}]++
-	t.tracer.mu.Unlock()
-	return resp, err
-}
-
-func (t *tracer) lines(caseName string) []string {
-	t.mu.Lock()
-	defer t.mu.Unlock()
-	var out []string
-	for k, n := range t.counts {
-		if k.caseName != caseName {
-			continue
-		}
-		status := strconv.Itoa(k.status)
-		if k.status == 0 {
-			status = "ERR"
-		}
-		out = append(out, fmt.Sprintf("TRACE case=%s %s %s -> %s x%d", caseName, k.method, k.path, status, n))
-	}
-	slices.Sort(out)
-	return out
-}
 
 // Exercise the same measurement code locally without any GitHub credentials.
 func TestRegistrySmoke(t *testing.T) {
@@ -145,13 +100,17 @@ func measure(t *testing.T, host, url, branch, file, ws string, state []byte, n i
 	var requests atomic.Int64
 	var trace *tracer
 	if os.Getenv("BENCH_TRACE") != "" {
-		trace = &tracer{counts: map[traceKey]int{}}
+		trace = &tracer{}
+		ctx = phasetrace.With(ctx, trace.phase)
 	}
+	// go-git registers transports process-wide. Keep these tests serial
+	// and restore the original client even when a sample fails.
+	scheme, _, _ := strings.Cut(url, "://")
+	defer gitclient.InstallProtocol(scheme, gitclient.Protocols[scheme])
+	gitRT := benchmarkTransport{http.DefaultTransport, &requests, trace, 0}
+	gitclient.InstallProtocol(scheme, githttp.NewClient(&http.Client{Transport: gitRT}))
 	openOCI := func() *oras.Client {
-		var rt http.RoundTripper = measuredTransport{http.DefaultTransport, &requests}
-		if trace != nil {
-			rt = tracingTransport{rt, trace}
-		}
+		rt := benchmarkTransport{http.DefaultTransport, &requests, trace, *requestDelay}
 		cfg := oras.Config{
 			PlainHTTP:  !live,
 			HTTPClient: &http.Client{Transport: rt},
@@ -186,23 +145,19 @@ func measure(t *testing.T, host, url, branch, file, ws string, state []byte, n i
 	verify(g.read())
 	read(c)
 	results := map[string][]time.Duration{}
-	// Git requests are not counted here; git RESULT lines report req=0.
 	reqResults := map[string][]int64{}
 	sample := func(key string, fn func()) {
-		if trace != nil {
-			trace.mu.Lock()
-			trace.currentCase = key
-			trace.mu.Unlock()
-		}
 		before := requests.Load()
 		start := time.Now()
-		fn()
 		if trace != nil {
-			trace.mu.Lock()
-			trace.currentCase = ""
-			trace.mu.Unlock()
+			trace.start(key, len(results[key])+1, start)
 		}
-		results[key] = append(results[key], time.Since(start))
+		fn()
+		elapsed := time.Since(start)
+		if trace != nil {
+			trace.end(start.Add(elapsed))
+		}
+		results[key] = append(results[key], elapsed)
 		reqResults[key] = append(reqResults[key], requests.Load()-before)
 	}
 	offset := bytes.Index(state, []byte("10000000"))
@@ -216,9 +171,12 @@ func measure(t *testing.T, host, url, branch, file, ws string, state []byte, n i
 		copy(next[offset:], strconv.Itoa(10000000+i))
 		sample("git-cycle", func() {
 			g.lock(id)
-			defer g.unlock(id)
+			defer func() { trace.phase("unlock"); g.unlock(id) }()
+			trace.phase("read")
 			verify(g.read())
+			trace.phase("verify")
 			g.verify(id)
+			trace.phase("write")
 			g.write(next)
 		})
 		sample("oci-cycle", func() {
@@ -237,10 +195,13 @@ func measure(t *testing.T, host, url, branch, file, ws string, state []byte, n i
 		pct := func(p int) int64 { return a[(len(a)*p+99)/100-1].Milliseconds() }
 		req := slices.Clone(reqResults[key])
 		slices.Sort(req)
+		if req[0] == 0 {
+			t.Fatalf("%s: missing HTTP measurements", key)
+		}
 		median := req[len(req)/2]
 		t.Logf("RESULT bytes=%d case=%s n=%d p50=%d p95=%d p99=%d ms req=%d", len(state), key, len(a), pct(50), pct(95), pct(99), median)
 		if trace != nil {
-			for _, line := range trace.lines(key) {
+			for _, line := range trace.lines(key, len(state)) {
 				t.Logf("%s", line)
 			}
 		}
