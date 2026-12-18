@@ -1509,8 +1509,8 @@ func (wc *workspaceClient) lock(ctx context.Context, info *LockInfo) (string, er
 	if wc.update != nil {
 		wc.update.lockDigest = stableDesc.Digest.String()
 		wc.update.lease = stableData
-		// ORAS ensured this blob existed while preparing our lock. Its
-		// immutable digest is still referenced by the verified lock manifest.
+		// The verified lock references this immutable blob, so later
+		// publications within the same Update can reuse it.
 		if isEmptyJSONDescriptor(stable.Config) {
 			wc.update.config = &stable.Config
 		}
@@ -1785,6 +1785,15 @@ func (wc *workspaceClient) unlock(ctx context.Context, id string) error {
 	if id == "" {
 		return errors.New("lock ID is required")
 	}
+	// Update already verified the exact lock manifest at acquisition. With
+	// a valid existing marker, no write is needed before the final digest
+	// check. Keep the ordinary ownership read before any marker creation.
+	if g := wc.update; g != nil && g.lockDigest != "" && g.lease != nil &&
+		g.lease.HolderID == id && wc.client.ghcrRegistry() && slices.Contains(g.hint.reservedTags, wc.unlockedTag) {
+		if marker, ok := wc.directUnlockedMarker(ctx); ok {
+			return wc.retagPrepared(ctx, marker, g.lockDigest, true)
+		}
+	}
 	fm, desc, err := wc.readLock(ctx)
 	if err != nil {
 		if isNotFound(err) && !isMissingContent(err) {
@@ -2020,14 +2029,26 @@ func (wc *workspaceClient) prepareLock(ctx context.Context, infoJSON string, gen
 	}
 
 	p := &lockPacker{orasRepository: wc.client.repoClient.inner}
-	desc, err := oras.PackManifest(ctx, p, oras.PackManifestVersion1_1, artifactTypeLock, oras.PackManifestOptions{
+	opts := oras.PackManifestOptions{
 		ManifestAnnotations: map[string]string{
 			annotationWorkspace: wc.stateID,
 			annotationLockID:    holderID,
 			annotationLockInfo:  infoJSON,
 			annotationLockGen:   string(lockDataJSON),
 		},
-	})
+	}
+	// The lock config and its single empty layer refer to the same blob.
+	// Use canonical descriptors, never metadata supplied by another writer.
+	// ORAS probes the layer even if only ConfigDescriptor is supplied.
+	if g := wc.update; g != nil && wc.client.ghcrRegistry() {
+		state := g.hint.stateManifest
+		if g.config != nil || (state != nil && isEmptyJSONDescriptor(state.Config)) {
+			empty := ocispec.DescriptorEmptyJSON
+			opts.ConfigDescriptor = &empty
+			opts.Layers = []ocispec.Descriptor{empty}
+		}
+	}
+	desc, err := oras.PackManifest(ctx, p, oras.PackManifestVersion1_1, artifactTypeLock, opts)
 	if err != nil {
 		return preparedLock{}, err
 	}
@@ -2450,10 +2471,21 @@ func (wc *workspaceClient) retagToUnlocked(ctx context.Context, expectedDigest s
 		return err
 	}
 
+	return wc.retagPrepared(ctx, marker, expectedDigest, allowStaleRead)
+}
+
+func (wc *workspaceClient) retagPrepared(ctx context.Context, marker preparedLock, expectedDigest string, allowStaleRead bool) error {
 	// Preflight: re-Resolve the lock tag right before overwriting it. A
 	// missing tag is fine (nobody holds the lock); a moved tag means another
 	// holder won — never overwrite their manifest with the marker.
 	current, preflightErr := wc.client.repoClient.inner.Resolve(ctx, wc.lockTag)
+	if wc.update != nil && isNotFound(preflightErr) {
+		if isMissingContent(preflightErr) {
+			return preflightErr
+		}
+		// Update cleanup must not recreate a lock that disappeared.
+		return nil
+	}
 	if preflightErr != nil && !isNotFound(preflightErr) {
 		return fmt.Errorf("failed to check lock tag %q before retag to unlocked: %w", wc.lockTag, preflightErr)
 	}
