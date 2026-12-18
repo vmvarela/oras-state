@@ -2,6 +2,7 @@ package compare
 
 import (
 	"bytes"
+	"flag"
 	"fmt"
 	"math/rand/v2"
 	"net"
@@ -12,6 +13,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -54,7 +56,7 @@ func startZot(b *testing.B) string {
 	return ""
 }
 
-func startGit(b *testing.B, data []byte) string {
+func startGit(b *testing.B, data []byte, requests *atomic.Int64) string {
 	b.Helper()
 	root := b.TempDir()
 	run := func(args ...string) string {
@@ -73,7 +75,11 @@ func startGit(b *testing.B, data []byte) string {
 	run("clone", "--bare", "seed", "state.git")
 	run("-C", "state.git", "config", "http.receivepack", "true")
 	h := &cgi.Handler{Path: filepath.Join(run("--exec-path"), "git-http-backend"), Env: []string{"GIT_PROJECT_ROOT=" + root, "GIT_HTTP_EXPORT_ALL=1"}}
-	srv := httptest.NewServer(h)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		time.Sleep(*requestDelay)
+		h.ServeHTTP(w, r)
+	}))
 	b.Cleanup(srv.Close)
 	b.Setenv("GIT_USERNAME", "bench")
 	b.Setenv("GIT_PASSWORD", "bench")
@@ -83,6 +89,7 @@ func startGit(b *testing.B, data []byte) string {
 type store struct {
 	read   func() []byte
 	write  func([]byte)
+	locked func(string, []byte)
 	lock   func(string)
 	verify func(string)
 	unlock func(string)
@@ -118,14 +125,28 @@ func newGit(b *testing.B, url string) store {
 	}
 }
 
-func newOCI(b *testing.B, host string) store {
+var requestDelay = flag.Duration("request-delay", 0, "simulated delay per Git and OCI request")
+
+type measuredTransport struct {
+	http.RoundTripper
+	requests *atomic.Int64
+}
+
+func (d measuredTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	d.requests.Add(1)
+	time.Sleep(*requestDelay)
+	return d.RoundTripper.RoundTrip(req)
+}
+
+func newOCI(b *testing.B, host string, requests *atomic.Int64) store {
 	ctx := b.Context()
 	tr := &http.Transport{}
-	c, err := oras.NewClient(host, "bench/state", oras.Config{PlainHTTP: true, HTTPClient: &http.Client{Transport: tr}})
+	c, err := oras.NewClient(host, "bench/state", oras.Config{PlainHTTP: true, HTTPClient: &http.Client{Transport: measuredTransport{tr, requests}}})
 	check(b, err)
 	return store{
 		read:   func() []byte { data, err := c.Get(ctx, "bench"); check(b, err); return data },
 		write:  func(data []byte) { check(b, c.Put(ctx, "bench", data)) },
+		locked: func(id string, data []byte) { check(b, c.PutLocked(ctx, "bench", id, data)) },
 		lock:   func(id string) { _, err := c.Lock(ctx, "bench", oras.LockInfo{ID: id}); check(b, err) },
 		verify: func(id string) { check(b, c.VerifyLock(ctx, "bench", id)) },
 		unlock: func(id string) { check(b, c.Unlock(ctx, "bench", id)) },
@@ -135,8 +156,11 @@ func newOCI(b *testing.B, host string) store {
 
 func BenchmarkStorage(b *testing.B) {
 	for _, size := range []int{10240, 102400, 1048576, 10485760} {
-		for _, op := range []string{"cold", "warm", "write", "lock", "cycle"} {
-			for _, backend := range []string{"git", "oci"} {
+		for _, op := range []string{"cycle", "cold", "warm", "write", "lock"} {
+			for _, backend := range []string{"git", "oci", "oci-locked"} {
+				if backend == "oci-locked" && op != "cycle" {
+					continue
+				}
 				b.Run(fmt.Sprintf("%d/%s/%s", size, op, backend), func(b *testing.B) {
 					prefix := `{"version":4,"serial":`
 					suffix := `,"outputs":{"data":{"type":"string","value":"`
@@ -145,17 +169,18 @@ func BenchmarkStorage(b *testing.B) {
 					for i := len(prefix) + 8 + len(suffix); i < len(state)-4; i++ {
 						state[i] = byte('a' + rng.IntN(26))
 					}
+					var requests atomic.Int64
 					var open func() store
 					if backend == "git" {
-						url := startGit(b, state)
+						url := startGit(b, state, &requests)
 						open = func() store { return newGit(b, url) }
 					} else {
 						host := startZot(b)
-						open = func() store { return newOCI(b, host) }
+						open = func() store { return newOCI(b, host, &requests) }
 					}
 					s := open()
 					defer s.close()
-					if backend == "oci" {
+					if backend != "git" {
 						s.write(state)
 					}
 					validate := func(data []byte) {
@@ -165,6 +190,7 @@ func BenchmarkStorage(b *testing.B) {
 					}
 					validate(s.read())
 					serial := 10000000
+					requests.Store(0)
 					for b.Loop() {
 						switch op {
 						case "cold":
@@ -184,15 +210,22 @@ func BenchmarkStorage(b *testing.B) {
 							if op == "cycle" {
 								s.lock(id)
 								validate(s.read())
-								s.verify(id)
+								if backend != "oci-locked" {
+									s.verify(id)
+								}
 							}
 							copy(state[len(prefix):], id)
-							s.write(state)
+							if op == "cycle" && backend == "oci-locked" {
+								s.locked(id, state)
+							} else {
+								s.write(state)
+							}
 							if op == "cycle" {
 								s.unlock(id)
 							}
 						}
 					}
+					b.ReportMetric(float64(requests.Load())/float64(b.N), "requests/op")
 					validate(s.read())
 				})
 			}

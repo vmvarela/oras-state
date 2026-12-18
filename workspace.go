@@ -164,7 +164,7 @@ func (wc *workspaceClient) checkWorkspaceTags(ctx context.Context, deferLockRead
 	g.SetLimit(10)
 	for _, tag := range identityTags {
 		g.Go(func() error {
-			manifest, err := preflightManifest(gctx, wc.client.repoClient.inner, tag)
+			manifest, _, err := fetchTagManifest(gctx, wc.client.repoClient.inner, tag)
 			if isNotFound(err) && !isMissingContent(err) {
 				// Concurrent deletion: no object remains to inspect.
 				return nil
@@ -189,34 +189,50 @@ func (wc *workspaceClient) checkWorkspaceTags(ctx context.Context, deferLockRead
 	return obs, nil
 }
 
-// Only preflight reads can use the tag GET shortcut. In particular, keep
-// digest-pinned reads and the lock protocol on their original paths.
-type preflightKey struct{}
+// A direct GET must carry an independent registry digest. Reads by pinned
+// descriptor (including deletion inventories) never use this path.
+type directManifestKey struct{}
 
 var errNeedResolve = errors.New("manifest GET requires descriptor resolution")
 
-func preflightManifest(ctx context.Context, repo orasRepository, tag string) (ocispec.Manifest, error) {
-	if f, ok := repo.(registry.ReferenceFetcher); ok {
-		m, err := retryWithResult(ctx, func(ctx context.Context) (ocispec.Manifest, error) {
-			desc, rc, err := f.FetchReference(context.WithValue(ctx, preflightKey{}, true), tag)
-			if err != nil {
-				return ocispec.Manifest{}, err
-			}
-			defer func() { _ = rc.Close() }()
-			if err := checkManifestDescriptor(desc); err != nil {
-				return ocispec.Manifest{}, err
-			}
-			data, err := readManifestBytes(rc, desc)
-			if err != nil {
-				return ocispec.Manifest{}, err
-			}
-			return decodeManifest(data, desc, tag)
-		})
-		// A GET 404 alone cannot distinguish deletion from missing content.
-		if !isNotFound(err) && !errors.Is(err, errNeedResolve) {
-			return m, err
-		}
+// fetchTagManifest always goes to the registry. Never cache lock ownership
+// between observations, even when both observations expect the same digest.
+func fetchTagManifest(ctx context.Context, repo orasRepository, tag string) (ocispec.Manifest, ocispec.Descriptor, error) {
+	m, d, err := tryDirectManifest(ctx, repo, tag)
+	if errors.Is(err, errNeedResolve) {
+		return resolveAndFetchManifest(ctx, repo, tag)
 	}
-	m, _, err := resolveAndFetchManifest(ctx, repo, tag)
-	return m, err
+	return m, d, err
+}
+
+func tryDirectManifest(ctx context.Context, repo orasRepository, tag string) (ocispec.Manifest, ocispec.Descriptor, error) {
+	f, ok := repo.(registry.ReferenceFetcher)
+	if !ok {
+		return ocispec.Manifest{}, ocispec.Descriptor{}, errNeedResolve
+	}
+
+	var m ocispec.Manifest
+	var desc ocispec.Descriptor
+	err := retry(ctx, func(ctx context.Context) error {
+		d, rc, err := f.FetchReference(context.WithValue(ctx, directManifestKey{}, true), tag)
+		if err != nil {
+			return err
+		}
+		defer func() { _ = rc.Close() }()
+		if err := checkManifestDescriptor(d); err != nil {
+			return err
+		}
+		data, err := readManifestBytes(rc, d)
+		if err != nil {
+			return err
+		}
+		m, err = decodeManifest(data, d, tag)
+		desc = d
+		return err
+	})
+	// A 404 alone cannot distinguish deletion from missing content.
+	if isNotFound(err) {
+		err = errNeedResolve
+	}
+	return m, desc, err
 }

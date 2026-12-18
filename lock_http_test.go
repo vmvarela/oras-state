@@ -20,8 +20,25 @@ func TestLockDirectHTTP(t *testing.T) {
 			return
 		}
 		ref := strings.TrimPrefix(r.URL.Path, prefix)
+		if r.Method == http.MethodGet && strings.HasPrefix(ref, lockTagPrefix) {
+			s.record(r.Method, ref)
+			s.mu.Lock()
+			d := s.tags[ref]
+			m, ok := s.manifests[d]
+			s.mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", m.mediaType)
+			w.Header().Set("Docker-Content-Digest", d)
+			w.Header().Set("Content-Length", strconv.Itoa(len(m.body)))
+			_, _ = w.Write(m.body)
+			return
+		}
 		switch r.Method {
 		case http.MethodHead:
+			s.record(r.Method, ref)
 			s.mu.Lock()
 			d := s.tags[ref]
 			m, ok := s.manifests[d]
@@ -49,10 +66,11 @@ func TestLockDirectHTTP(t *testing.T) {
 			t.Fatalf("lock = %q, %v", got, err)
 		}
 		held := s.tagDigest(wc.lockTag)
-		want := []tagRetryReq{{http.MethodPut, wc.lockTag}, {http.MethodGet, held}, {http.MethodGet, held}}
+		want := []tagRetryReq{{http.MethodPut, wc.lockTag}, {http.MethodGet, wc.lockTag}, {http.MethodGet, wc.lockTag}}
 		if i > 0 {
 			want = append([]tagRetryReq{{http.MethodGet, s.tagDigest(wc.unlockedTag)}}, want...)
 		}
+		want = append([]tagRetryReq{{http.MethodHead, wc.lockTag}}, want...)
 		if reqs := s.requests()[start:]; !slices.Equal(reqs, want) {
 			t.Fatalf("lock GET/PUT = %v, want %v", reqs, want)
 		}
@@ -69,7 +87,7 @@ func TestLockDirectHTTP(t *testing.T) {
 			anchor = tagRetryReq{http.MethodGet, marker}
 		}
 		// ORAS reads the held manifest again for referrer indexing on Delete.
-		want = []tagRetryReq{{http.MethodGet, held}, {http.MethodGet, held}, anchor, {http.MethodPut, wc.lockTag}}
+		want = []tagRetryReq{{http.MethodGet, wc.lockTag}, {http.MethodGet, held}, {http.MethodHead, wc.unlockedTag}, anchor, {http.MethodHead, wc.lockTag}, {http.MethodPut, wc.lockTag}, {http.MethodHead, wc.lockTag}}
 		if reqs := s.requests()[start:]; !slices.Equal(reqs, want) {
 			t.Fatalf("unlock GET/PUT = %v, want %v", reqs, want)
 		}

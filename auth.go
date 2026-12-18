@@ -267,6 +267,9 @@ func newORASRepositoryClient(registry, repository string, cfg Config) (*orasRepo
 		return nil, fmt.Errorf("failed to create remote repository: %w", err)
 	}
 	repo.TagListPageSize = tagListPageSize
+	// Bound ORAS's replay buffer. Registries that start an upload session
+	// instead are handled by ORAS using the returned upload location.
+	repo.SingleRequestPushThreshold = 4 << 20
 
 	if cfg.PlainHTTP {
 		repo.Registry.PlainHTTP = true
@@ -411,13 +414,22 @@ type userAgentRoundTripper struct {
 func (u *userAgentRoundTripper) RoundTrip(req *http.Request) (*http.Response, error) {
 	req = req.Clone(req.Context())
 	req.Header.Set("User-Agent", u.userAgent)
+	direct := req.Context().Value(directManifestKey{}) != nil && req.Method == http.MethodGet && strings.Contains(req.URL.Path, "/manifests/")
+	if direct {
+		// Mutable tags, especially locks, must be revalidated by intermediaries.
+		req.Header.Set("Cache-Control", "no-cache")
+	}
 	resp, err := u.next.RoundTrip(req)
 	// ORAS can derive a missing digest from the body itself. Require a
 	// registry digest for the shortcut, otherwise resolve it separately.
 	// Ignore unrelated requests (e.g. the auth challenge's token exchange).
-	if err == nil && resp.StatusCode == http.StatusOK && req.Context().Value(preflightKey{}) != nil &&
-		req.Method == http.MethodGet && strings.Contains(req.URL.Path, "/manifests/") &&
-		(resp.Header.Get("Docker-Content-Digest") == "" || resp.ContentLength < 0) {
+	if err != nil || !direct {
+		return resp, err
+	}
+	// A redirect may end at a signed URL outside /manifests/. Pin the
+	// descriptor before following redirects for content in that case.
+	if (resp.StatusCode >= 300 && resp.StatusCode < 400) ||
+		(resp.StatusCode == http.StatusOK && (resp.Header.Get("Docker-Content-Digest") == "" || resp.ContentLength < 0)) {
 		_ = resp.Body.Close()
 		return nil, errNeedResolve
 	}

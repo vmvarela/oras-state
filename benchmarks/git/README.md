@@ -16,6 +16,16 @@ For more samples of one operation, use e.g.
 go test -run '^$' -bench '^BenchmarkStorage$/^102400$/^cycle$' -benchtime=10x -count=5
 ```
 
+The cycle includes three variants. `git` uses the Git storage adapter,
+`oci` calls VerifyLock then Put, and `oci-locked` calls PutLocked with the
+acquired lock ID. The latter verifies ownership again after staging.
+The requests/op metric counts HTTP requests during the timed loop.
+Use the same delay for both adapters to explore latency sensitivity.
+
+```sh
+go test -run '^$' -bench '^BenchmarkStorage$/^102400$/^cycle$' -benchtime=5x -count=3 -request-delay=10ms
+```
+
 Each sub-benchmark starts a temporary loopback service and seeds one state
 before timing. The Git fixture uses Smart HTTP via Git's CGI backend and a
 temporary bare repository. The OCI fixture uses a persistent Zot process.
