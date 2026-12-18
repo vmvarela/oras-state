@@ -12,6 +12,9 @@ import (
 	oras "github.com/vmvarela/oras-state"
 )
 
+type updater interface {
+	Update(context.Context, string, oras.LockInfo, func(context.Context, []byte) ([]byte, error)) error
+}
 type lockedWriter interface {
 	PutLocked(context.Context, string, string, []byte) error
 }
@@ -56,7 +59,7 @@ func main() {
 			log.Fatalf("current state mismatch at serial %d", serial)
 		}
 	}
-	serial, ok := map[string]int{"seed": 0, "upgrade": 1, "rollback": 2, "reopen": 3}[step]
+	serial, ok := map[string]int{"seed": 0, "upgrade": 1, "rollback": 2, "reopen": 3, "check-update": 4}[step]
 	if !ok {
 		log.Fatal("unknown compatibility step")
 	}
@@ -66,7 +69,21 @@ func main() {
 		log.Fatal("candidate is missing GetVersion")
 	}
 	expect(serial)
-	if step != "reopen" {
+	if step == "reopen" {
+		u, ok := any(c).(updater)
+		if !ok {
+			log.Fatal("candidate is missing Update")
+		}
+		check(u.Update(ctx, ws, oras.LockInfo{ID: "writer-update"}, func(_ context.Context, current []byte) ([]byte, error) {
+			if !bytes.Equal(current, state(serial)) {
+				return nil, fmt.Errorf("Update input mismatch at serial %d", serial)
+			}
+			return state(serial + 1), nil
+		}))
+		serial++
+		c.WaitForRetention()
+		expect(serial)
+	} else if step != "check-update" {
 		id, err := c.Lock(ctx, ws, oras.LockInfo{ID: "writer-" + step})
 		check(err)
 		expect(serial)

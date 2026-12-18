@@ -16,9 +16,11 @@ For more samples of one operation, use e.g.
 go test -run '^$' -bench '^BenchmarkStorage$/^102400$/^cycle$' -benchtime=10x -count=5
 ```
 
-The cycle includes three variants. `git` uses the Git storage adapter,
+The cycle includes four variants. `git` uses the Git storage adapter,
 `oci` calls VerifyLock then Put, and `oci-locked` calls PutLocked with the
-acquired lock ID. The latter verifies ownership again after staging.
+acquired lock ID. The `oci-update` case uses the coordinated Update callback.
+Both locked write paths verify ownership again after staging. All variants
+compare the input bytes and change only the serial.
 The requests/op metric counts HTTP requests during the timed loop.
 Use the same delay for both adapters to explore latency sensitivity.
 
