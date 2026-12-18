@@ -1,0 +1,163 @@
+package compare
+
+import (
+	"bytes"
+	"context"
+	"math/rand/v2"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"slices"
+	"strconv"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	oras "github.com/vmvarela/oras-state"
+)
+
+const project = "vmvarela/oras-state"
+
+// Exercise the same measurement code locally without any GitHub credentials.
+func TestRegistrySmoke(t *testing.T) {
+	if os.Getenv("BENCH_LOCAL") != "1" {
+		t.Skip("set BENCH_LOCAL=1 for disposable local services")
+	}
+	host := startZot(t)
+	payload := synthetic(100 * 1024)
+	url := startGit(t, payload, new(atomic.Int64))
+	measure(t, host, url, "master", "state.json", "local", payload, 2, false)
+}
+
+func TestRegistryLive(t *testing.T) {
+	if os.Getenv("BENCH_LIVE") != "1" {
+		t.Skip("manual registry benchmark")
+	}
+	if os.Getenv("GITHUB_REPOSITORY") != project || os.Getenv("GITHUB_REF") != "refs/heads/master" || os.Getenv("GIT_PASSWORD") == "" {
+		t.Fatal("requires the master workflow and run token")
+	}
+	run := "bench-" + os.Getenv("GITHUB_RUN_ID") + "-" + os.Getenv("GITHUB_RUN_ATTEMPT")
+	if !regexp.MustCompile(`^bench-[0-9]+-[0-9]+$`).MatchString(run) {
+		t.Fatal("invalid run identifiers")
+	}
+	for _, size := range []int{102400, 1048576, 10485760} {
+		t.Run(strconv.Itoa(size), func(t *testing.T) {
+			name := run + "-" + strconv.Itoa(size)
+			data := synthetic(size)
+			file := name + ".json"
+			url := "https://github.com/" + project + ".git"
+			seed(t, url, name, file, data)
+			measure(t, "ghcr.io", url, name, file, name, data, 5, true)
+		})
+	}
+}
+
+func synthetic(size int) []byte {
+	data := []byte(`{"version":4,"serial":10000000,"outputs":{"data":{"type":"string","value":"`)
+	rng := rand.New(rand.NewPCG(1, 2))
+	for len(data) < size-4 {
+		data = append(data, byte('a'+rng.IntN(26)))
+	}
+	return append(data, `"}}}`...)
+}
+
+// An orphan branch contains only the synthetic payload. Refuse to replace an
+// existing branch. Keep authentication out of command arguments and logs.
+func seed(t *testing.T, url, name, file string, data []byte) {
+	dir := t.TempDir()
+	git := func(args ...string) error {
+		cmd := exec.Command("git", args...)
+		cmd.Dir = dir
+		cmd.Stderr = os.Stderr
+		return cmd.Run()
+	}
+	ask := filepath.Join(dir, "askpass")
+	check(t, os.WriteFile(ask, []byte("#!/bin/sh\ncase \"$1\" in *Username*) echo x-access-token;; *) printf '%s\\n' \"$GIT_PASSWORD\";; esac\n"), 0700))
+	t.Setenv("GIT_ASKPASS", ask)
+	t.Setenv("GIT_TERMINAL_PROMPT", "0")
+	check(t, git("init", "-q", "-b", name))
+	check(t, os.WriteFile(filepath.Join(dir, file), data, 0600))
+	check(t, git("add", "--", file))
+	check(t, git("-c", "user.name=benchmark", "-c", "user.email=bench@example.invalid", "commit", "-qm", "Synthetic state"))
+	ref := "refs/heads/" + name
+	check(t, git("push", "--force-with-lease="+ref+":", url, "HEAD:"+ref))
+	t.Cleanup(func() {
+		if err := git("push", url, "--delete", ref); err != nil {
+			t.Errorf("remove %s: %v", ref, err)
+		}
+	})
+}
+
+func measure(t *testing.T, host, url, branch, file, ws string, state []byte, n int, live bool) {
+	ctx := t.Context()
+	openOCI := func() *oras.Client {
+		cfg := oras.Config{PlainHTTP: !live}
+		if live {
+			cfg.Token = os.Getenv("GIT_PASSWORD")
+		}
+		c, err := oras.NewClient(host, project, cfg)
+		check(t, err)
+		return c
+	}
+	c := openOCI()
+	defer c.Close()
+	if live {
+		defer func() {
+			cleanup, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+			defer cancel()
+			if err := c.DeleteWorkspace(cleanup, ws); err != nil {
+				t.Errorf("cleanup %s: %v", ws, err)
+			}
+		}()
+	}
+	check(t, c.Put(ctx, ws, state))
+	openGit := func() store { return gitStore(t, url, branch, file) }
+	g := openGit()
+	verify := func(got []byte) {
+		if !bytes.Equal(state, got) {
+			t.Fatal("state mismatch")
+		}
+	}
+	read := func(c *oras.Client) { got, err := c.Get(ctx, ws); check(t, err); verify(got) }
+	verify(g.read())
+	read(c)
+	var results = map[string][]time.Duration{}
+	sample := func(key string, fn func()) {
+		start := time.Now()
+		fn()
+		results[key] = append(results[key], time.Since(start))
+	}
+	offset := bytes.Index(state, []byte("10000000"))
+	for i := 1; i <= n; i++ {
+		id := ws + "-" + strconv.Itoa(i)
+		sample("git-new", func() { verify(openGit().read()) })
+		sample("oci-new", func() { fresh := openOCI(); defer fresh.Close(); read(fresh) })
+		sample("git-warm", func() { verify(g.read()) })
+		sample("oci-warm", func() { read(c) })
+		next := bytes.Clone(state)
+		copy(next[offset:], strconv.Itoa(10000000+i))
+		sample("git-cycle", func() {
+			g.lock(id)
+			defer g.unlock(id)
+			verify(g.read())
+			g.verify(id)
+			g.write(next)
+		})
+		sample("oci-cycle", func() {
+			check(t, c.Update(ctx, ws, oras.LockInfo{ID: id}, func(_ context.Context, b []byte) ([]byte, error) { verify(b); return next, nil }))
+		})
+		state = next
+		if live {
+			time.Sleep(3 * time.Second)
+		}
+	}
+	verify(g.read())
+	read(c)
+	for _, key := range []string{"git-new", "oci-new", "git-warm", "oci-warm", "git-cycle", "oci-cycle"} {
+		a := results[key]
+		slices.Sort(a)
+		pct := func(p int) int64 { return a[(len(a)*p+99)/100-1].Milliseconds() }
+		t.Logf("RESULT bytes=%d case=%s n=%d p50=%d p95=%d p99=%d ms", len(state), key, len(a), pct(50), pct(95), pct(99))
+	}
+}

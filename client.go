@@ -1252,6 +1252,9 @@ func (wc *workspaceClient) acquire(ctx context.Context, info LockInfo) (string, 
 			return "", err
 		}
 	}
+	if wc.update != nil {
+		wc.update.hint = obs
+	}
 	return wc.lock(ctx, &info)
 }
 
@@ -1437,8 +1440,12 @@ func (wc *workspaceClient) lock(ctx context.Context, info *LockInfo) (string, er
 	// This narrows the race window but does NOT eliminate it: a rival can
 	// still win immediately after this second read. Generation + read-back is
 	// a mitigation, not strong mutual exclusion.
-	timer := time.NewTimer(wc.client.effectiveLockStabilityDelay())
+	delay := wc.client.effectiveLockStabilityDelay()
+	timer := time.NewTimer(delay)
 	defer timer.Stop()
+	if wc.update != nil {
+		wc.prefetchUpdate(ctx, delay)
+	}
 	select {
 	case <-ctx.Done():
 		return "", failVerification(ctx.Err())
@@ -2326,6 +2333,9 @@ func (wc *workspaceClient) isLockStale(data *lockManifestData) bool {
 }
 
 func (wc *workspaceClient) clearLock(ctx context.Context, desc ocispec.Descriptor, allowStaleRead bool) error {
+	if wc.client.ghcrLockDeleteUnsupported.Load() {
+		return wc.retagToUnlocked(ctx, desc.Digest.String(), allowStaleRead)
+	}
 	err := retry(ctx, func(ctx context.Context) error {
 		return wc.client.repoClient.inner.Delete(ctx, desc)
 	})
@@ -2334,6 +2344,13 @@ func (wc *workspaceClient) clearLock(ctx context.Context, desc ocispec.Descripto
 	}
 	if !isDeleteUnsupported(err) {
 		return err
+	}
+	// Learn only from a real GHCR manifest DELETE. A failed GET during
+	// ORAS indexing or a permissions error is not capability evidence.
+	var resp *orasErrcode.ErrorResponse
+	host, _, _, parseErr := parseGHCRRepository(wc.client.repoClient.repository)
+	if parseErr == nil && host == ghcrHost && errors.As(err, &resp) && resp.Method == http.MethodDelete {
+		wc.client.ghcrLockDeleteUnsupported.Store(true)
 	}
 	return wc.retagToUnlocked(ctx, desc.Digest.String(), allowStaleRead)
 }
