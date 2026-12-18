@@ -523,23 +523,17 @@ func (c *Client) putState(ctx context.Context, stateID, lockID string, data []by
 }
 
 func (wc *workspaceClient) writeChecked(ctx context.Context, obs workspaceObservation, lockID string, data []byte) error {
-	c := wc.client
-	if lockID != "" {
-		if err := wc.verifyLock(ctx, lockID); err != nil {
-			return err
-		}
-	}
-	// Local validation runs before any write, so an invalid request never
-	// leaves a marker behind.
-	if err := c.checkStateSize(len(data)); err != nil {
+	// Only reads may overlap. In particular a listed marker can disappear,
+	// so defer its creation until ownership and all other checks succeed.
+	marker, err := wc.checkWrite(ctx, obs, lockID, len(data))
+	if err != nil {
 		return err
 	}
-	if c.config.WorkspaceLayout != WorkspaceLayoutLegacy {
-		// The marker is published BEFORE any state manifest. A failure or
-		// ambiguous result aborts the Put: never warn-and-continue. A later
-		// initialization failure leaves the marker in place for explicit
-		// reset; it is deliberately not cleared here.
-		if err := wc.ensureWorkspaceMarker(ctx, obs); err != nil {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	if wc.client.config.WorkspaceLayout != WorkspaceLayoutLegacy && !marker {
+		if err := wc.createWorkspaceMarker(ctx); err != nil {
 			return err
 		}
 	}
@@ -773,25 +767,38 @@ func (wc *workspaceClient) createWorkspaceMarker(ctx context.Context) error {
 	return nil
 }
 
-// ensureWorkspaceMarker adopts existing unmarked state and rejects marker-only
-// state. Only Put calls it, and it runs before any state publication. An
-// existing marker is always validated (identity, exact artifact type, zero
-// layers) before it is treated as established: a corrupt/incomplete marker
-// fails closed and no state publication follows.
-func (wc *workspaceClient) ensureWorkspaceMarker(ctx context.Context, obs workspaceObservation) error {
-	if obs.markerPresent {
-		present, err := wc.verifiedMarkerPresent(ctx)
-		if err != nil {
-			return err
-		}
-		if present {
-			if !obs.statePresent {
-				return wc.markerOnlyError()
+// checkWrite reports whether a validated marker already exists. The
+// post-upload lock check in publishState remains independent of this one.
+func (wc *workspaceClient) checkWrite(ctx context.Context, obs workspaceObservation, lockID string, size int) (bool, error) {
+	sizeErr := wc.client.checkStateSize(size)
+	if !obs.markerPresent || sizeErr != nil {
+		if lockID != "" {
+			if err := wc.verifyLock(ctx, lockID); err != nil {
+				return false, err
 			}
-			return nil
 		}
+		return false, sizeErr
 	}
-	return wc.createWorkspaceMarker(ctx)
+
+	var present bool
+	checkMarker := func(ctx context.Context) error {
+		var err error
+		present, err = wc.verifiedMarkerPresent(ctx)
+		if err == nil && present && !obs.statePresent {
+			return wc.markerOnlyError()
+		}
+		return err
+	}
+	if lockID == "" {
+		err := checkMarker(ctx)
+		return present, err
+	}
+
+	group, readCtx := errgroup.WithContext(ctx)
+	group.Go(func() error { return wc.verifyLock(readCtx, lockID) })
+	group.Go(func() error { return checkMarker(readCtx) })
+	err := group.Wait()
+	return present, err
 }
 
 func (wc *workspaceClient) markerOnlyError() error {
