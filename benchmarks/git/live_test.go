@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"math/rand/v2"
+	"net/http"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -91,8 +92,12 @@ func seed(t *testing.T, url, name, file string, data []byte) {
 
 func measure(t *testing.T, host, url, branch, file, ws string, state []byte, n int, live bool) {
 	ctx := t.Context()
+	var requests atomic.Int64
 	openOCI := func() *oras.Client {
-		cfg := oras.Config{PlainHTTP: !live}
+		cfg := oras.Config{
+			PlainHTTP:  !live,
+			HTTPClient: &http.Client{Transport: measuredTransport{http.DefaultTransport, &requests}},
+		}
 		if live {
 			cfg.Token = os.Getenv("GIT_PASSWORD")
 		}
@@ -122,11 +127,15 @@ func measure(t *testing.T, host, url, branch, file, ws string, state []byte, n i
 	read := func(c *oras.Client) { got, err := c.Get(ctx, ws); check(t, err); verify(got) }
 	verify(g.read())
 	read(c)
-	var results = map[string][]time.Duration{}
+	results := map[string][]time.Duration{}
+	// Git requests are not counted here; git RESULT lines report req=0.
+	reqResults := map[string][]int64{}
 	sample := func(key string, fn func()) {
+		before := requests.Load()
 		start := time.Now()
 		fn()
 		results[key] = append(results[key], time.Since(start))
+		reqResults[key] = append(reqResults[key], requests.Load()-before)
 	}
 	offset := bytes.Index(state, []byte("10000000"))
 	for i := 1; i <= n; i++ {
@@ -158,6 +167,9 @@ func measure(t *testing.T, host, url, branch, file, ws string, state []byte, n i
 		a := results[key]
 		slices.Sort(a)
 		pct := func(p int) int64 { return a[(len(a)*p+99)/100-1].Milliseconds() }
-		t.Logf("RESULT bytes=%d case=%s n=%d p50=%d p95=%d p99=%d ms", len(state), key, len(a), pct(50), pct(95), pct(99))
+		req := slices.Clone(reqResults[key])
+		slices.Sort(req)
+		median := req[len(req)/2]
+		t.Logf("RESULT bytes=%d case=%s n=%d p50=%d p95=%d p99=%d ms req=%d", len(state), key, len(a), pct(50), pct(95), pct(99), median)
 	}
 }

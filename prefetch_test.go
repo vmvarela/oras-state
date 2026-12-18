@@ -29,7 +29,7 @@ func (r *speculativeRepo) Fetch(ctx context.Context, d ocispec.Descriptor) (io.R
 }
 
 func TestUpdatePrefetch(t *testing.T) {
-	for _, mode := range []string{"same", "changed", "failed", "canceled", "lost"} {
+	for _, mode := range []string{"same", "changed", "failed", "canceled", "lost", "deadline"} {
 		t.Run(mode, func(t *testing.T) {
 			ctx, cancel := context.WithCancel(t.Context())
 			defer cancel()
@@ -37,6 +37,9 @@ func TestUpdatePrefetch(t *testing.T) {
 			r := &speculativeRepo{delegatingRepo: delegatingRepo{inner: inner}}
 			c := newTestClient(&orasRepositoryClient{inner: r})
 			defer c.Close()
+			if mode == "deadline" {
+				c.config.LockStabilityDelay = time.Millisecond
+			}
 			wc := newWorkspaceClient(c, "dev")
 			if err := c.Put(ctx, "dev", []byte("original")); err != nil {
 				t.Fatal(err)
@@ -59,10 +62,14 @@ func TestUpdatePrefetch(t *testing.T) {
 						return err
 					}
 					return inner.Tag(ctx, d, wc.lockTag)
+				case "deadline":
+					<-readCtx.Done()
+					return readCtx.Err()
 				}
 				return nil
 			}
 			calls := 0
+			start := time.Now()
 			err := c.Update(ctx, "dev", LockInfo{ID: "owner"}, func(_ context.Context, b []byte) ([]byte, error) {
 				calls++
 				want := "original"
@@ -93,6 +100,11 @@ func TestUpdatePrefetch(t *testing.T) {
 			}
 			if err != nil || calls != 1 || r.reads.Load() != want {
 				t.Fatalf("calls=%d reads=%d want=%d err=%v", calls, r.reads.Load(), want, err)
+			}
+			if mode == "deadline" {
+				if elapsed := time.Since(start); elapsed > 5*time.Second {
+					t.Errorf("Update took %v, prefetch deadline did not bound the speculative read", elapsed)
+				}
 			}
 		})
 	}
