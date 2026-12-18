@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // Exercise the real remote.Repository against a registry without DELETE.
@@ -20,7 +21,7 @@ func TestLockDirectHTTP(t *testing.T) {
 			return
 		}
 		ref := strings.TrimPrefix(r.URL.Path, prefix)
-		if r.Method == http.MethodGet && strings.HasPrefix(ref, lockTagPrefix) {
+		if r.Method == http.MethodGet && (strings.HasPrefix(ref, lockTagPrefix) || strings.HasPrefix(ref, unlockedTagPrefix)) {
 			s.record(r.Method, ref)
 			s.mu.Lock()
 			d := s.tags[ref]
@@ -82,15 +83,88 @@ func TestLockDirectHTTP(t *testing.T) {
 		if marker == "" || marker != s.tagDigest(wc.lockTag) {
 			t.Fatal("unlock marker digest changed")
 		}
-		anchor := tagRetryReq{http.MethodPut, wc.unlockedTag}
+		anchor := []tagRetryReq{{http.MethodGet, wc.unlockedTag}, {http.MethodHead, wc.unlockedTag}, {http.MethodPut, wc.unlockedTag}}
 		if i > 0 {
-			anchor = tagRetryReq{http.MethodGet, marker}
+			anchor = []tagRetryReq{{http.MethodGet, wc.unlockedTag}}
 		}
 		// ORAS reads the held manifest again for referrer indexing on Delete.
-		want = []tagRetryReq{{http.MethodGet, wc.lockTag}, {http.MethodGet, held}, {http.MethodHead, wc.unlockedTag}, anchor, {http.MethodHead, wc.lockTag}, {http.MethodPut, wc.lockTag}, {http.MethodHead, wc.lockTag}}
+		want = append([]tagRetryReq{{http.MethodGet, wc.lockTag}, {http.MethodGet, held}}, anchor...)
+		want = append(want, tagRetryReq{http.MethodHead, wc.lockTag}, tagRetryReq{http.MethodPut, wc.lockTag}, tagRetryReq{http.MethodHead, wc.lockTag})
 		if reqs := s.requests()[start:]; !slices.Equal(reqs, want) {
 			t.Fatalf("unlock GET/PUT = %v, want %v", reqs, want)
 		}
+	}
+}
+
+// Once the 405 fallback is known, locked-* persists pointing at the unlocked
+// marker; the next acquisition must read it by tag without a leading HEAD.
+func TestLockDirectHTTP_GHCRSkipsHeadAfterFallback(t *testing.T) {
+	s := &tagRetryServer{t: t, manifests: make(map[string]seededManifest), tags: make(map[string]string)}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		const prefix = "/v2/test/repo/manifests/"
+		if !strings.HasPrefix(r.URL.Path, prefix) {
+			s.ServeHTTP(w, r)
+			return
+		}
+		ref := strings.TrimPrefix(r.URL.Path, prefix)
+		if r.Method == http.MethodGet && (strings.HasPrefix(ref, lockTagPrefix) || strings.HasPrefix(ref, unlockedTagPrefix)) {
+			s.record(r.Method, ref)
+			s.mu.Lock()
+			d := s.tags[ref]
+			m, ok := s.manifests[d]
+			s.mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", m.mediaType)
+			w.Header().Set("Docker-Content-Digest", d)
+			w.Header().Set("Content-Length", strconv.Itoa(len(m.body)))
+			_, _ = w.Write(m.body)
+			return
+		}
+		switch r.Method {
+		case http.MethodHead:
+			s.record(r.Method, ref)
+			s.mu.Lock()
+			d := s.tags[ref]
+			m, ok := s.manifests[d]
+			s.mu.Unlock()
+			if !ok {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			w.Header().Set("Content-Type", m.mediaType)
+			w.Header().Set("Content-Length", strconv.Itoa(len(m.body)))
+			w.Header().Set("Docker-Content-Digest", d)
+		case http.MethodDelete:
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		default:
+			s.ServeHTTP(w, r)
+		}
+	}))
+	defer srv.Close()
+	wc := newTagRetryRepo(t, srv)
+	wc.client.repoClient.repository = "ghcr.io/test/repo"
+	wc.client.config.LockStabilityDelay = time.Millisecond
+
+	id, err := wc.lock(t.Context(), &LockInfo{ID: "first"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := wc.unlock(t.Context(), id); err != nil {
+		t.Fatal(err)
+	}
+	if !wc.client.ghcrLockDeleteUnsupported.Load() {
+		t.Fatal("405 fallback capability not learned")
+	}
+	start := len(s.requests())
+	if _, err := wc.lock(t.Context(), &LockInfo{ID: "second"}); err != nil {
+		t.Fatal(err)
+	}
+	want := []tagRetryReq{{http.MethodGet, wc.lockTag}, {http.MethodPut, wc.lockTag}, {http.MethodGet, wc.lockTag}, {http.MethodGet, wc.lockTag}}
+	if reqs := s.requests()[start:]; !slices.Equal(reqs, want) {
+		t.Fatalf("lock requests = %v, want %v", reqs, want)
 	}
 }
 
