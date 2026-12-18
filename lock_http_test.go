@@ -1,6 +1,8 @@
 package orasstate
 
 import (
+	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -96,11 +98,24 @@ func TestLockDirectHTTP(t *testing.T) {
 	}
 }
 
-// Once the 405 fallback is known, locked-* persists pointing at the unlocked
-// marker; the next acquisition must read it by tag without a leading HEAD.
-func TestLockDirectHTTP_GHCRSkipsHeadAfterFallback(t *testing.T) {
+// A fresh GHCR client should skip DELETE and read a listed lock by tag.
+func TestLockDirectHTTP_GHCR(t *testing.T) {
+	var omitLock bool // guarded by s.mu
 	s := &tagRetryServer{t: t, manifests: make(map[string]seededManifest), tags: make(map[string]string)}
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path == "/v2/test/repo/tags/list" {
+			s.mu.Lock()
+			defer s.mu.Unlock()
+			var tags []string
+			for tag := range s.tags {
+				if omitLock && strings.HasPrefix(tag, lockTagPrefix) {
+					continue
+				}
+				tags = append(tags, tag)
+			}
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": "test/repo", "tags": tags})
+			return
+		}
 		const prefix = "/v2/test/repo/manifests/"
 		if !strings.HasPrefix(r.URL.Path, prefix) {
 			s.ServeHTTP(w, r)
@@ -138,6 +153,7 @@ func TestLockDirectHTTP_GHCRSkipsHeadAfterFallback(t *testing.T) {
 			w.Header().Set("Content-Length", strconv.Itoa(len(m.body)))
 			w.Header().Set("Docker-Content-Digest", d)
 		case http.MethodDelete:
+			t.Error("unexpected GHCR manifest DELETE")
 			w.WriteHeader(http.StatusMethodNotAllowed)
 		default:
 			s.ServeHTTP(w, r)
@@ -148,23 +164,33 @@ func TestLockDirectHTTP_GHCRSkipsHeadAfterFallback(t *testing.T) {
 	wc.client.repoClient.repository = "ghcr.io/test/repo"
 	wc.client.config.LockStabilityDelay = time.Millisecond
 
-	id, err := wc.lock(t.Context(), &LockInfo{ID: "first"})
+	id, err := wc.acquire(t.Context(), LockInfo{ID: "first"})
 	if err != nil {
 		t.Fatal(err)
 	}
 	if err := wc.unlock(t.Context(), id); err != nil {
 		t.Fatal(err)
 	}
-	if !wc.client.ghcrLockDeleteUnsupported.Load() {
-		t.Fatal("405 fallback capability not learned")
-	}
+	wc = newTagRetryRepo(t, srv)
+	wc.client.repoClient.repository = "ghcr.io/test/repo"
+	wc.client.config.LockStabilityDelay = time.Millisecond
 	start := len(s.requests())
-	if _, err := wc.lock(t.Context(), &LockInfo{ID: "second"}); err != nil {
+	if _, err := wc.acquire(t.Context(), LockInfo{ID: "second"}); err != nil {
 		t.Fatal(err)
 	}
-	want := []tagRetryReq{{http.MethodGet, wc.lockTag}, {http.MethodPut, wc.lockTag}, {http.MethodGet, wc.lockTag}, {http.MethodGet, wc.lockTag}}
+	want := []tagRetryReq{{http.MethodGet, wc.unlockedTag}, {http.MethodGet, wc.lockTag}, {http.MethodPut, wc.lockTag}, {http.MethodGet, wc.lockTag}, {http.MethodGet, wc.lockTag}}
 	if reqs := s.requests()[start:]; !slices.Equal(reqs, want) {
 		t.Fatalf("lock requests = %v, want %v", reqs, want)
+	}
+	// A stale listing must never let a rival overwrite a live holder.
+	s.mu.Lock()
+	omitLock = true
+	s.mu.Unlock()
+	if _, err := wc.client.Lock(t.Context(), wc.stateID, LockInfo{ID: "rival"}); !errors.Is(err, errStateLocked) {
+		t.Fatalf("omitted lock: got %v, want contention", err)
+	}
+	if err := wc.verifyLock(t.Context(), "second"); err != nil {
+		t.Fatal(err)
 	}
 }
 
