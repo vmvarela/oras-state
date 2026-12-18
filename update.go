@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"time"
 
+	"github.com/vmvarela/oras-state/internal/phasetrace"
+
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 )
 
@@ -38,11 +40,13 @@ func (c *Client) Update(ctx context.Context, stateID string, info LockInfo, chan
 	defer cancel()
 	wc := newWorkspaceClient(c, stateID)
 	wc.update = &updateGuard{}
+	phasetrace.Set(ctx, "lock")
 	id, err := wc.acquire(ctx, info)
 	if err != nil {
 		return err
 	}
 	defer func() {
+		phasetrace.Set(ctx, "unlock")
 		cleanup, stop := context.WithTimeout(context.WithoutCancel(ctx), lockCleanupTimeout)
 		defer stop()
 		// Only release the exact lock we acquired. An unrelated layout
@@ -53,6 +57,7 @@ func (c *Client) Update(ctx context.Context, stateID string, info LockInfo, chan
 	}()
 	// The pre-lock manifest may already be stale. Always read after the
 	// stability check, including on first use and in legacy layout.
+	phasetrace.Set(ctx, "read")
 	current, before, err := wc.readForUpdate(ctx)
 	if err != nil {
 		return err
@@ -63,6 +68,7 @@ func (c *Client) Update(ctx context.Context, stateID string, info LockInfo, chan
 	if isStoredLeaseExpired(wc.update.lease) {
 		return fmt.Errorf("lock %q expired before update callback", wc.lockTag)
 	}
+	phasetrace.Set(ctx, "change")
 	next, err := change(ctx, current)
 	if err != nil {
 		return err
@@ -73,6 +79,7 @@ func (c *Client) Update(ctx context.Context, stateID string, info LockInfo, chan
 	if next == nil {
 		return errors.New("update returned nil state")
 	}
+	phasetrace.Set(ctx, "verify")
 	obs, err := wc.checkBeforeLockRead(ctx)
 	if err != nil {
 		return err
@@ -91,6 +98,7 @@ func (c *Client) Update(ctx context.Context, stateID string, info LockInfo, chan
 	if obs.stateDigest != before {
 		return ErrStateChanged
 	}
+	phasetrace.Set(ctx, "write")
 	return wc.writeChecked(ctx, obs, id, next)
 }
 
@@ -109,6 +117,7 @@ func (wc *workspaceClient) prefetchUpdate(ctx context.Context, delay time.Durati
 	if len(layers) != 1 || layers[0].MediaType != mediaTypeStateLayer || layers[0].Size <= 0 || layers[0].Size > 1<<20 {
 		return
 	}
+	phasetrace.Set(ctx, "prefetch")
 	readCtx, cancel := context.WithTimeout(ctx, delay)
 	defer cancel()
 	data, err := wc.readStateManifest(readCtx, wc.stateTag, *hint.stateManifest)

@@ -30,6 +30,9 @@ jobs:
       - run: go test -race -count=1 -timeout 10m -coverprofile=coverage.out ./...
       - name: Coverage summary
         run: go tool cover -func=coverage.out | tail -n 1
+      - name: Test registry benchmark instrumentation
+        working-directory: benchmarks/git
+        run: go test -mod=readonly -race -count=1 ./...
 
   lint:
     name: Lint
