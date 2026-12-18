@@ -3,6 +3,8 @@ package orasstate
 import (
 	"context"
 	"errors"
+	"io"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -260,5 +262,86 @@ func TestUpdateLockEmptyBlobReuse(t *testing.T) {
 		if !isEmptyJSONDescriptor(manifest.Config) || len(manifest.Config.Annotations) != 0 || len(manifest.Layers) != 1 || !isEmptyJSONDescriptor(manifest.Layers[0]) {
 			t.Fatal("unexpected empty config or layer")
 		}
+	}
+}
+
+type updateMarkerRepo struct {
+	*fakeORASRepo
+	marker       string
+	reads        atomic.Int32
+	afterPublish func(context.Context, string) error
+}
+
+func (r *updateMarkerRepo) PushReference(ctx context.Context, d ocispec.Descriptor, body io.Reader, tag string) error {
+	if err := r.fakeORASRepo.PushReference(ctx, d, body, tag); err != nil {
+		return err
+	}
+	if r.afterPublish != nil {
+		return r.afterPublish(ctx, tag)
+	}
+	return nil
+}
+
+func (r *updateMarkerRepo) FetchReference(ctx context.Context, tag string) (ocispec.Descriptor, io.ReadCloser, error) {
+	if tag == r.marker {
+		r.reads.Add(1)
+	}
+	d, err := r.Resolve(ctx, tag)
+	if err != nil {
+		return d, nil, err
+	}
+	body, err := r.Fetch(ctx, d)
+	return d, body, err
+}
+
+func TestUpdateReusesVerifiedUnlockMarker(t *testing.T) {
+	ctx := t.Context()
+	r := &updateMarkerRepo{fakeORASRepo: newFakeORASRepo()}
+	c := newTestClient(&orasRepositoryClient{repository: "ghcr.io/test/repo", inner: r})
+	defer c.Close()
+	c.config.LockStabilityDelay = time.Millisecond
+	wc := newWorkspaceClient(c, "dev")
+	r.marker = wc.unlockedTag
+	write := func(context.Context, []byte) ([]byte, error) { return []byte("state"), nil }
+	if err := c.Update(ctx, "dev", LockInfo{ID: "first"}, write); err != nil {
+		t.Fatal(err)
+	}
+	initial := r.tags[r.marker]
+	r.reads.Store(0)
+	if err := c.Update(ctx, "dev", LockInfo{ID: "second"}, write); err != nil {
+		t.Fatal(err)
+	}
+	if r.reads.Load() != 2 || r.tags[wc.lockTag].Digest != initial.Digest {
+		t.Fatalf("want two preflight reads and exact marker reuse, got %d reads and lock %s", r.reads.Load(), r.tags[wc.lockTag].Digest)
+	}
+	// A callback can change the marker. Never use the acquisition copy
+	// when the second observation sees a different, invalid artifact.
+	r.reads.Store(0)
+	err := c.Update(ctx, "dev", LockInfo{ID: "third"}, func(ctx context.Context, _ []byte) ([]byte, error) {
+		return []byte("updated"), r.Tag(ctx, r.tags[wc.stateTag], r.marker)
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r.reads.Load() < 3 || !wc.holdsUnlockMarker(ctx, r.tags[r.marker]) || r.tags[wc.lockTag].Digest != r.tags[r.marker].Digest {
+		t.Fatal("invalid marker was not repaired before cleanup")
+	}
+
+	// Change the holder after publication, when cleanup has a reusable
+	// marker. An identical ID must not permit releasing another generation.
+	rival, err := wc.packLockManifest(ctx, `{"ID":"fourth"}`, 42, 0, "fourth")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r.afterPublish = func(ctx context.Context, tag string) error {
+		if tag == wc.stateTag {
+			return r.Tag(ctx, rival, wc.lockTag)
+		}
+		return nil
+	}
+	r.reads.Store(0)
+	err = c.Update(ctx, "dev", LockInfo{ID: "fourth"}, write)
+	if err == nil || r.tags[wc.lockTag].Digest != rival.Digest || r.reads.Load() != 2 {
+		t.Fatalf("replacement lock lost or not detected: %v", err)
 	}
 }
