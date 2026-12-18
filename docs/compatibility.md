@@ -134,6 +134,8 @@ The state tag is read again after acquisition. A changed digest, a failed
 preload or a timeout uses the ordinary state read. No bytes are shared across
 operations. Lock and Get used separately do not preload.
 
-After GHCR returns HTTP 405 to a lock manifest DELETE, that client uses the
-verified unlock marker path directly for later locks in the same repository.
-Authorization errors are not cached. State and history deletion are unchanged.
+On ghcr.io, lock cleanup uses the verified unlock marker from the first
+operation, skipping the unsupported manifest DELETE. A listed lock tag is
+read directly even by a fresh client. An omitted tag still gets a fresh
+lookup. Other registries retain DELETE with a 405 fallback. State and
+history deletion are unchanged.

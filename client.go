@@ -252,6 +252,7 @@ type workspaceClient struct {
 	stateTag       string
 	versionTagBase string
 	lockTag        string
+	lockListed     bool
 	unlockedTag    string
 	markerTag      string
 	ghcrCache      *ghcrVersionCache
@@ -1264,6 +1265,7 @@ func (wc *workspaceClient) acquire(ctx context.Context, info LockInfo) (string, 
 	if wc.update != nil {
 		wc.update.hint = obs
 	}
+	wc.lockListed = c.ghcrRegistry() && slices.Contains(obs.reservedTags, wc.lockTag)
 	return wc.lock(ctx, &info)
 }
 
@@ -1291,9 +1293,9 @@ func (wc *workspaceClient) lock(ctx context.Context, info *LockInfo) (string, er
 		lockDesc   ocispec.Descriptor
 		err        error
 	)
-	if wc.client.ghcrLockDeleteUnsupported.Load() {
-		// After the 405 fallback the locked-* tag persists pointing at the
-		// unlocked marker, so a tag GET replaces the resolve+digest GET pair.
+	if wc.lockListed {
+		// The listing only selects GET vs HEAD. Always read the current
+		// lock, even when the listing omitted it.
 		lockM, lockDesc, err = wc.readLock(ctx)
 	} else {
 		lockM, lockDesc, err = wc.fetchManifestWithDesc(ctx, wc.lockTag)
@@ -2357,7 +2359,9 @@ func (wc *workspaceClient) isLockStale(data *lockManifestData) bool {
 }
 
 func (wc *workspaceClient) clearLock(ctx context.Context, desc ocispec.Descriptor, allowStaleRead bool) error {
-	if wc.client.ghcrLockDeleteUnsupported.Load() {
+	// GHCR rejects manifest DELETE. Skip the probe and its authorization
+	// round trips even on the first unlock. Explicit deletion is separate.
+	if wc.client.ghcrRegistry() {
 		return wc.retagToUnlocked(ctx, desc.Digest.String(), allowStaleRead)
 	}
 	err := retry(ctx, func(ctx context.Context) error {
@@ -2368,13 +2372,6 @@ func (wc *workspaceClient) clearLock(ctx context.Context, desc ocispec.Descripto
 	}
 	if !isDeleteUnsupported(err) {
 		return err
-	}
-	// Learn only from a real GHCR manifest DELETE. A failed GET during
-	// ORAS indexing or a permissions error is not capability evidence.
-	var resp *orasErrcode.ErrorResponse
-	host, _, _, parseErr := parseGHCRRepository(wc.client.repoClient.repository)
-	if parseErr == nil && host == ghcrHost && errors.As(err, &resp) && resp.Method == http.MethodDelete {
-		wc.client.ghcrLockDeleteUnsupported.Store(true)
 	}
 	return wc.retagToUnlocked(ctx, desc.Digest.String(), allowStaleRead)
 }

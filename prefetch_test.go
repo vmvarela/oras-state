@@ -122,16 +122,16 @@ func (r *lockDeleteProbe) Delete(ctx context.Context, d ocispec.Descriptor) erro
 	return &errcode.ErrorResponse{Method: r.method, StatusCode: r.status}
 }
 
-func TestGHCRLockDeleteCapability(t *testing.T) {
+func TestLockDeleteByRegistry(t *testing.T) {
 	for _, tc := range []struct {
 		name, host, method string
 		status, calls      int
 	}{
-		{"ghcr", "ghcr.io", "DELETE", 405, 1},
+		{"ghcr", "ghcr.io", "DELETE", 405, 0},
 		{"other", "example.org", "DELETE", 405, 2},
 		{"lookalike", "ghcr.io.example.org", "DELETE", 405, 2},
-		{"get", "ghcr.io", "GET", 405, 2},
-		{"denied", "ghcr.io", "DELETE", 403, 2},
+		{"get", "example.org", "GET", 405, 2},
+		{"denied", "example.org", "DELETE", 403, 2},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			r := &lockDeleteProbe{delegatingRepo: delegatingRepo{inner: newFakeORASRepo()}, method: tc.method, status: tc.status}
@@ -154,9 +154,6 @@ func TestGHCRLockDeleteCapability(t *testing.T) {
 			}
 			if r.calls != tc.calls {
 				t.Fatalf("DELETE attempts=%d, want %d", r.calls, tc.calls)
-			}
-			if newTestClient(repo).ghcrLockDeleteUnsupported.Load() {
-				t.Fatal("capability leaked between clients")
 			}
 		})
 	}
