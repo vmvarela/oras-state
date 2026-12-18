@@ -208,13 +208,24 @@ func fetchTagManifest(ctx context.Context, repo orasRepository, tag string) (oci
 }
 
 func tryDirectManifest(ctx context.Context, repo orasRepository, tag string) (ocispec.Manifest, ocispec.Descriptor, error) {
+	data, desc, err := tryDirectManifestBytes(ctx, repo, tag)
+	if err != nil {
+		return ocispec.Manifest{}, desc, err
+	}
+	m, err := decodeManifest(data, desc, tag)
+	return m, desc, err
+}
+
+func tryDirectManifestBytes(ctx context.Context, repo orasRepository, tag string) ([]byte, ocispec.Descriptor, error) {
 	f, ok := repo.(registry.ReferenceFetcher)
 	if !ok {
-		return ocispec.Manifest{}, ocispec.Descriptor{}, errNeedResolve
+		return nil, ocispec.Descriptor{}, errNeedResolve
 	}
 
-	var m ocispec.Manifest
-	var desc ocispec.Descriptor
+	var (
+		data []byte
+		desc ocispec.Descriptor
+	)
 	err := retry(ctx, func(ctx context.Context) error {
 		d, rc, err := f.FetchReference(context.WithValue(ctx, directManifestKey{}, true), tag)
 		if err != nil {
@@ -224,11 +235,7 @@ func tryDirectManifest(ctx context.Context, repo orasRepository, tag string) (oc
 		if err := checkManifestDescriptor(d); err != nil {
 			return err
 		}
-		data, err := readManifestBytes(rc, d)
-		if err != nil {
-			return err
-		}
-		m, err = decodeManifest(data, d, tag)
+		data, err = readManifestBytes(rc, d)
 		desc = d
 		return err
 	})
@@ -236,5 +243,8 @@ func tryDirectManifest(ctx context.Context, repo orasRepository, tag string) (oc
 	if isNotFound(err) {
 		err = errNeedResolve
 	}
-	return m, desc, err
+	if err != nil {
+		return nil, ocispec.Descriptor{}, err
+	}
+	return data, desc, nil
 }

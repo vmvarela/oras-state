@@ -1276,8 +1276,19 @@ func (wc *workspaceClient) lock(ctx context.Context, info *LockInfo) (string, er
 		return "", fmt.Errorf("lock info with a non-empty ID is required")
 	}
 
-	var currentGen *lockManifestData
-	lockM, lockDesc, err := wc.fetchManifestWithDesc(ctx, wc.lockTag)
+	var (
+		currentGen *lockManifestData
+		lockM      ocispec.Manifest
+		lockDesc   ocispec.Descriptor
+		err        error
+	)
+	if wc.client.ghcrLockDeleteUnsupported.Load() {
+		// After the 405 fallback the locked-* tag persists pointing at the
+		// unlocked marker, so a tag GET replaces the resolve+digest GET pair.
+		lockM, lockDesc, err = wc.readLock(ctx)
+	} else {
+		lockM, lockDesc, err = wc.fetchManifestWithDesc(ctx, wc.lockTag)
+	}
 	if err != nil {
 		if !isNotFound(err) || isMissingContent(err) {
 			return "", fmt.Errorf("failed to read current lock state: %w", err)
@@ -2356,6 +2367,9 @@ func (wc *workspaceClient) clearLock(ctx context.Context, desc ocispec.Descripto
 }
 
 func (wc *workspaceClient) ensureUnlockedMarker(ctx context.Context) (preparedLock, error) {
+	if marker, ok := wc.directUnlockedMarker(ctx); ok {
+		return marker, nil
+	}
 	existing, resolveErr := retryWithResult(ctx, func(ctx context.Context) (ocispec.Descriptor, error) {
 		return wc.client.repoClient.inner.Resolve(ctx, wc.unlockedTag)
 	})
@@ -2384,6 +2398,21 @@ func (wc *workspaceClient) ensureUnlockedMarker(ctx context.Context) (preparedLo
 		return preparedLock{}, err
 	}
 	return marker, nil
+}
+
+// directUnlockedMarker reuses a verified tombstone from one tag-addressed GET
+// when the registry returns an independent digest; unsupported reads, misses
+// and invalid content fall through to the resolve-and-fetch path.
+func (wc *workspaceClient) directUnlockedMarker(ctx context.Context) (preparedLock, bool) {
+	body, desc, err := tryDirectManifestBytes(ctx, wc.client.repoClient.inner, wc.unlockedTag)
+	if err != nil {
+		return preparedLock{}, false
+	}
+	data, err := decodeCopyManifest(body, desc)
+	if err != nil || !wc.client.isCopyUnlockMarker(data, strings.TrimPrefix(wc.unlockedTag, unlockedTagPrefix)) {
+		return preparedLock{}, false
+	}
+	return preparedLock{desc, body}, true
 }
 
 // Reuse only the verified bytes, never a re-encoded marker.
