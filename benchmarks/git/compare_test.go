@@ -22,14 +22,14 @@ import (
 	oras "github.com/vmvarela/oras-state"
 )
 
-func check(b *testing.B, err error) {
+func check(b testing.TB, err error) {
 	b.Helper()
 	if err != nil {
 		b.Fatal(err)
 	}
 }
 
-func startZot(b *testing.B) string {
+func startZot(b testing.TB) string {
 	b.Helper()
 	dir := b.TempDir()
 	l, err := net.Listen("tcp", "127.0.0.1:0")
@@ -57,7 +57,7 @@ func startZot(b *testing.B) string {
 	return ""
 }
 
-func startGit(b *testing.B, data []byte, requests *atomic.Int64) string {
+func startGit(b testing.TB, data []byte, requests *atomic.Int64) string {
 	b.Helper()
 	root := b.TempDir()
 	run := func(args ...string) string {
@@ -98,9 +98,12 @@ type store struct {
 	close  func()
 }
 
-func newGit(b *testing.B, url string) store {
+func newGit(b testing.TB, url string) store {
+	return gitStore(b, url, "master", "state.json")
+}
+func gitStore(b testing.TB, url, branch, file string) store {
 	c := git.NewStorageClient()
-	p := &git.RequestMetadataParams{Repository: url, Ref: "master", State: "state.json"}
+	p := &git.RequestMetadataParams{Repository: url, Ref: branch, State: file}
 	connect := func() { check(b, c.Connect(p)) }
 	info := func(id string) []byte { return []byte(fmt.Sprintf(`{"ID":%q}`, id)) }
 	return store{

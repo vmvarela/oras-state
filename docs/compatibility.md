@@ -125,3 +125,15 @@ TF_ORAS_HARBOR_TEST=1 \
 - Large state is validated live on Zot (2 MiB); GHCR and Harbor are not exercised with large states.
 - Repository copy (`PlanCopy`/`CopyTo`) is exercised on Zot only; GHCR and Harbor copies are untested.
 - The Harbor job boots a single-node instance with its default settings, so multi-node deployments, robot accounts with scoped permissions, and project immutability policies are not covered.
+
+## Update latency
+
+For uncompressed states up to 1 MiB, Update can fetch the previously observed
+layer during the lock stability wait. This is bounded by the wait interval.
+The state tag is read again after acquisition. A changed digest, a failed
+preload or a timeout uses the ordinary state read. No bytes are shared across
+operations. Lock and Get used separately do not preload.
+
+After GHCR returns HTTP 405 to a lock manifest DELETE, that client uses the
+verified unlock marker path directly for later locks in the same repository.
+Authorization errors are not cached. State and history deletion are unchanged.

@@ -12,6 +12,7 @@ import (
 	"runtime/debug"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
@@ -172,10 +173,11 @@ type Config struct {
 // Client is the top-level ORAS client that holds the shared OCI repository
 // client and configuration for state operations.
 type Client struct {
-	repoClient   *orasRepositoryClient
-	config       Config
-	retentionSem chan struct{}
-	retentionWg  sync.WaitGroup
+	ghcrLockDeleteUnsupported atomic.Bool
+	repoClient                *orasRepositoryClient
+	config                    Config
+	retentionSem              chan struct{}
+	retentionWg               sync.WaitGroup
 	// retentionMu serializes retentionWg.Add against Close's Wait: Add
 	// concurrently with Wait panics, and the mutex is never held while
 	// retention work runs.

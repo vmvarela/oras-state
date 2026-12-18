@@ -54,3 +54,24 @@ A run reports means per batch, not per-request percentiles.
 
 Results depend on Git server implementation, disk, CPU and network. These
 fixtures do not model GitHub, GHCR, concurrent writers or long histories.
+
+## GitHub and GHCR
+
+The Registry benchmark runs on manual dispatch from master. A master push
+must both change live_test.go and include `[registry-benchmark]` in its head
+commit message to opt in. Pull requests cannot run the credentialed job.
+
+This test creates temporary orphan branches and lock refs in vmvarela/oras-state
+and run-specific workspaces in ghcr.io/vmvarela/oras-state. The job token needs
+Git push access and package write and cleanup access. It attempts scoped cleanup
+after each case. GHCR may retain untagged versions. No package-wide purge runs.
+
+The run compares 100 KiB, 1 MiB and 10 MiB synthetic states. Five paired
+observations per size include reads on new and reused clients, then one
+read-modify-write cycle per backend. OCI uses Update. Only the serial changes.
+New clients may reuse HTTP connection pools. Timings exclude initial seeding
+and final cleanup. Percentiles use nearest rank. At five samples p95 and p99
+both equal the maximum and should be treated as descriptive only.
+
+Use `BENCH_LOCAL=1 go test -count=1 -run '^TestRegistrySmoke$' -v` in this
+directory with Zot on PATH for a local check without GitHub credentials.
