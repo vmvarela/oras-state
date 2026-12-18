@@ -59,40 +59,33 @@ A marker without current state is an error, not an empty workspace.
 A tag that resolves but has missing manifest or layer content is also an error, including in the legacy layout.
 `Get` uses the manifest it checked up front, so it can return that revision even if the tag moves before it reads the blob.
 
-`Put` does not take a lock for you. For a read–modify–write, acquire the lock before reading and pass its ID to `PutLocked`.
-`PutLocked` shares a single workspace check across verification and writing. It reads the lock before writing and again after staging the data, before publishing the current state.
-If the second check fails, staged content and a first-use recovery marker may remain. The final check and publication are separate requests, so callers must still coordinate writers.
-Save this helper as `update.go` alongside `main.go` and call it from your adapter with a unique operation ID and a function that computes the next state. It keeps any `Unlock` error even when the update fails.
+For a read–modify–write within one process, `Update` acquires the lock and
+reads the state after acquisition. Pass a unique lock ID per attempt. The
+callback runs at most once and receives nil on first use. Return the next
+state bytes or an error. A nil result also aborts the write.
 
 ```go
-package main
-
-import (
-	"context"
-	"errors"
-
-	orasstate "github.com/vmvarela/oras-state"
-)
-
-func updateState(ctx context.Context, client *orasstate.Client, workspace, operationID string, update func([]byte) ([]byte, error)) (err error) {
-	lockID, err := client.Lock(ctx, workspace, orasstate.LockInfo{ID: operationID, Operation: "apply"})
-	if err != nil {
-		return err
-	}
-	defer func() {
-		err = errors.Join(err, client.Unlock(context.WithoutCancel(ctx), workspace, lockID))
-	}()
-	state, err := client.Get(ctx, workspace)
-	if err != nil {
-		return err
-	}
-	next, err := update(state)
-	if err != nil {
-		return err
-	}
-	return client.PutLocked(ctx, workspace, lockID, next)
+func updateState(ctx context.Context, client *orasstate.Client, workspace, operationID string,
+    change func(context.Context, []byte) ([]byte, error)) error {
+    info := orasstate.LockInfo{ID: operationID, Operation: "apply"}
+    return client.Update(ctx, workspace, info, change)
 }
 ```
+
+`Update` checks the workspace again after the callback. If it observes that
+the state manifest changed, it returns an error matching `ErrStateChanged`.
+It also checks the exact lock digest and stored lease before writing and
+after staging the data. The final check and publication are separate requests.
+A competing writer can still race publication. Keep the callback within
+the lease and honor its context. The lock is never renewed automatically.
+
+Cleanup gets a separate 30-second budget even after cancellation. A cleanup
+error can accompany a successful write. Inspect the state before retrying.
+A failed first write can leave a recovery marker or staged blobs.
+
+Adapters managing lock lifetime across separate calls can keep using
+`Lock`, `Get`, `PutLocked` and `Unlock`. `PutLocked` verifies ownership before
+writing and after staging. Plain `Put` does not acquire or verify a lock.
 
 ### Locking and ambiguous writes
 

@@ -64,6 +64,7 @@ func TestReleaseCompatibility(t *testing.T) {
 				{current, "upgrade"},
 				{old, "rollback"},
 				{current, "reopen"},
+				{old, "check-update"},
 			}
 			for _, layout := range []string{"hashed", "legacy"} {
 				for _, compression := range []string{"plain", "gzip"} {

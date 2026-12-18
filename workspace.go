@@ -93,6 +93,7 @@ type workspaceObservation struct {
 	tagsListed    bool
 	reservedTags  []string
 	stateManifest *ocispec.Manifest
+	stateDigest   string
 }
 
 // checkWorkspace is a preflight, NOT CAS. It neither fences old binaries nor
@@ -164,7 +165,7 @@ func (wc *workspaceClient) checkWorkspaceTags(ctx context.Context, deferLockRead
 	g.SetLimit(10)
 	for _, tag := range identityTags {
 		g.Go(func() error {
-			manifest, _, err := fetchTagManifest(gctx, wc.client.repoClient.inner, tag)
+			manifest, desc, err := fetchTagManifest(gctx, wc.client.repoClient.inner, tag)
 			if isNotFound(err) && !isMissingContent(err) {
 				// Concurrent deletion: no object remains to inspect.
 				return nil
@@ -179,6 +180,7 @@ func (wc *workspaceClient) checkWorkspaceTags(ctx context.Context, deferLockRead
 			// orders it before any caller reads the observation.
 			if tag == wc.stateTag {
 				obs.stateManifest = &manifest
+				obs.stateDigest = desc.Digest.String()
 			}
 			return nil
 		})

@@ -45,7 +45,7 @@ func (wc *workspaceClient) checkLegacyWorkspace(ctx context.Context) (workspaceO
 	// identity checking for state that already exists.
 	var obs workspaceObservation
 	for _, tag := range []string{wc.stateTag, wc.lockTag, wc.unlockedTag} {
-		m, _, err := wc.fetchManifestWithDesc(ctx, tag)
+		m, desc, err := wc.fetchManifestWithDesc(ctx, tag)
 		if isNotFound(err) {
 			continue
 		}
@@ -60,6 +60,7 @@ func (wc *workspaceClient) checkLegacyWorkspace(ctx context.Context) (workspaceO
 		}
 		if tag == wc.stateTag {
 			obs.stateManifest = &m
+			obs.stateDigest = desc.Digest.String()
 		}
 	}
 	return obs, nil

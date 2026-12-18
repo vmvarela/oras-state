@@ -79,8 +79,9 @@ driver against the working tree and against each tag with its own Go module.
 
 Each case uses a separate repository on a disposable Zot registry. The tagged
 version writes serial 1, the candidate reads it and writes serial 2, the tagged
-version reads that and writes serial 3, then the candidate reopens it. Writers
-take and release the lock. The candidate uses `PutLocked` when available.
+version reads that and writes serial 3, then the candidate uses `Update` to
+write serial 4. The tagged version reads it back. Writers take and release
+the lock. The candidate uses `PutLocked` for serial 2 when available.
 The driver compares exact state bytes and retained revisions where supported.
 
 Each tag runs eight combinations of hashed or legacy layout, plain or gzip

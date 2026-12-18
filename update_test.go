@@ -1,0 +1,208 @@
+package orasstate
+
+import (
+	"context"
+	"errors"
+	"testing"
+	"testing/synctest"
+	"time"
+
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
+)
+
+func updateFixture(t *testing.T) (*Client, *workspaceClient, *lockedWriteRepo) {
+	t.Helper()
+	r := &lockedWriteRepo{delegatingRepo: delegatingRepo{inner: newFakeORASRepo()}}
+	c := newTestClient(&orasRepositoryClient{inner: r})
+	t.Cleanup(func() { c.Close() })
+	c.config.LockStabilityDelay = time.Millisecond
+	wc := newWorkspaceClient(c, "dev")
+	r.lockTag = wc.lockTag
+	return c, wc, r
+}
+
+func TestUpdateLifecycle(t *testing.T) {
+	c, wc, r := updateFixture(t)
+	ctx := t.Context()
+	for _, tc := range []struct{ before, after string }{{"", "first"}, {"first", "second"}} {
+		calls := 0
+		r.listings.Store(0)
+		err := c.Update(ctx, "dev", LockInfo{ID: tc.after}, func(ctx context.Context, data []byte) ([]byte, error) {
+			calls++
+			if string(data) != tc.before || tc.before == "" && data != nil {
+				t.Fatalf("input = %q", data)
+			}
+			if err := wc.verifyLock(ctx, tc.after); err != nil {
+				t.Fatal(err)
+			}
+			return []byte(tc.after), nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if calls != 1 || r.listings.Load() != 2 {
+			t.Fatalf("callback calls=%d, listings=%d", calls, r.listings.Load())
+		}
+		if _, held := r.inner.tags[wc.lockTag]; held {
+			t.Fatal("lock leaked")
+		}
+		if got, err := c.Get(ctx, "dev"); err != nil || string(got) != tc.after {
+			t.Fatalf("Get=%q, %v", got, err)
+		}
+	}
+}
+
+func TestUpdateRefusesConcurrentStateChange(t *testing.T) {
+	for _, layout := range []WorkspaceLayout{WorkspaceLayoutHashed, WorkspaceLayoutLegacy} {
+		for _, initial := range []bool{false, true} {
+			c, _, _ := updateFixture(t)
+			c.config.WorkspaceLayout = layout
+			ctx := t.Context()
+			if initial {
+				if err := c.Put(ctx, "dev", []byte("original")); err != nil {
+					t.Fatal(err)
+				}
+			}
+			calls := 0
+			err := c.Update(ctx, "dev", LockInfo{ID: "mine"}, func(ctx context.Context, _ []byte) ([]byte, error) {
+				calls++
+				return []byte("stale"), c.Put(ctx, "dev", []byte("rival"))
+			})
+			if !errors.Is(err, ErrStateChanged) || calls != 1 {
+				t.Fatalf("layout=%v initial=%v: calls=%d err=%v", layout, initial, calls, err)
+			}
+			if got, err := c.Get(ctx, "dev"); err != nil || string(got) != "rival" {
+				t.Fatalf("Get=%q, %v", got, err)
+			}
+		}
+	}
+}
+
+func TestUpdateRejectsReplacedLockEvenWithSameID(t *testing.T) {
+	for _, when := range []string{"callback", "upload"} {
+		t.Run(when, func(t *testing.T) {
+			c, wc, r := updateFixture(t)
+			ctx := t.Context()
+			if err := c.Put(ctx, "dev", []byte("old")); err != nil {
+				t.Fatal(err)
+			}
+			rival, err := wc.packLockManifest(ctx, `{"ID":"mine"}`, 42, 0, "mine")
+			if err != nil {
+				t.Fatal(err)
+			}
+			replace := func(ctx context.Context) error { return r.inner.Tag(ctx, rival, wc.lockTag) }
+			if when == "upload" {
+				r.afterLayer = replace
+			}
+			err = c.Update(ctx, "dev", LockInfo{ID: "mine"}, func(ctx context.Context, _ []byte) ([]byte, error) {
+				if when == "callback" {
+					return []byte("new"), replace(ctx)
+				}
+				return []byte("new"), nil
+			})
+			if err == nil || r.inner.tags[wc.lockTag].Digest != rival.Digest {
+				t.Fatalf("replacement lock was not protected: %v", err)
+			}
+			if got, err := c.Get(ctx, "dev"); err != nil || string(got) != "old" {
+				t.Fatalf("Get=%q, %v", got, err)
+			}
+		})
+	}
+}
+
+func TestUpdateAbort(t *testing.T) {
+	for _, mode := range []string{"nil", "error", "cancel", "mixed", "panic"} {
+		t.Run(mode, func(t *testing.T) {
+			c, wc, r := updateFixture(t)
+			ctx, cancel := context.WithCancel(t.Context())
+			defer cancel()
+			sentinel := errors.New("stop")
+			defer func() {
+				if v := recover(); v != nil && (mode != "panic" || v != sentinel) {
+					panic(v)
+				}
+				for _, tag := range []string{wc.lockTag, wc.stateTag, wc.markerTag} {
+					if _, ok := r.inner.tags[tag]; ok {
+						t.Errorf("unexpected tag %q", tag)
+					}
+				}
+			}()
+			err := c.Update(ctx, "dev", LockInfo{ID: "mine"}, func(ctx context.Context, _ []byte) ([]byte, error) {
+				switch mode {
+				case "nil":
+					return nil, nil
+				case "error":
+					return []byte("ignored"), sentinel
+				case "cancel":
+					cancel()
+				case "panic":
+					panic(sentinel)
+				case "mixed":
+					return []byte("new"), r.inner.Tag(ctx, r.inner.tags[wc.lockTag], "state-legacy")
+				}
+				return []byte("new"), nil
+			})
+			if err == nil || mode == "panic" || mode == "error" && !errors.Is(err, sentinel) || mode == "cancel" && !errors.Is(err, context.Canceled) {
+				t.Fatalf("unexpected result: %v", err)
+			}
+		})
+	}
+}
+
+type updateCleanupErrorRepo struct {
+	delegatingRepo
+	failure error
+}
+
+func (r *updateCleanupErrorRepo) Delete(context.Context, ocispec.Descriptor) error { return r.failure }
+
+func TestUpdateJoinsCleanupError(t *testing.T) {
+	failed, cleanup := errors.New("callback"), errors.New("cleanup")
+	r := &updateCleanupErrorRepo{delegatingRepo{newFakeORASRepo()}, cleanup}
+	c := newTestClient(&orasRepositoryClient{inner: r})
+	defer c.Close()
+	c.config.LockStabilityDelay = time.Millisecond
+	err := c.Update(t.Context(), "dev", LockInfo{ID: "mine"}, func(context.Context, []byte) ([]byte, error) { return nil, failed })
+	if !errors.Is(err, failed) || !errors.Is(err, cleanup) {
+		t.Fatal(err)
+	}
+}
+
+func TestUpdateExpiresDuringCallback(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		c, wc, r := updateFixture(t)
+		c.config.LockTTL = time.Minute
+		err := c.Update(t.Context(), "dev", LockInfo{ID: "mine"}, func(context.Context, []byte) ([]byte, error) {
+			time.Sleep(2 * time.Minute)
+			return []byte("late"), nil
+		})
+		if err == nil {
+			t.Fatal("published after expiry")
+		}
+		for _, tag := range []string{wc.stateTag, wc.markerTag, wc.lockTag} {
+			if _, ok := r.inner.tags[tag]; ok {
+				t.Errorf("unexpected tag %q", tag)
+			}
+		}
+	})
+}
+
+func TestUpdateRejectsIncompleteState(t *testing.T) {
+	c, wc, r := updateFixture(t)
+	ctx := t.Context()
+	if err := c.Put(ctx, "dev", []byte("existing")); err != nil {
+		t.Fatal(err)
+	}
+	// The state tag still resolves but its manifest has disappeared.
+	delete(r.inner.blobs, r.inner.tags[wc.stateTag].Digest)
+	err := c.Update(ctx, "dev", LockInfo{ID: "mine"}, func(context.Context, []byte) ([]byte, error) {
+		t.Fatal("callback received incomplete state")
+		return nil, nil
+	})
+	if err == nil {
+		t.Fatal("expected failure")
+	}
+	if _, ok := r.inner.tags[wc.lockTag]; ok {
+		t.Fatal("lock leaked")
+	}
+}

@@ -2,6 +2,7 @@ package compare
 
 import (
 	"bytes"
+	"context"
 	"flag"
 	"fmt"
 	"math/rand/v2"
@@ -90,6 +91,7 @@ type store struct {
 	read   func() []byte
 	write  func([]byte)
 	locked func(string, []byte)
+	update func(string, func([]byte) []byte)
 	lock   func(string)
 	verify func(string)
 	unlock func(string)
@@ -147,6 +149,9 @@ func newOCI(b *testing.B, host string, requests *atomic.Int64) store {
 		read:   func() []byte { data, err := c.Get(ctx, "bench"); check(b, err); return data },
 		write:  func(data []byte) { check(b, c.Put(ctx, "bench", data)) },
 		locked: func(id string, data []byte) { check(b, c.PutLocked(ctx, "bench", id, data)) },
+		update: func(id string, fn func([]byte) []byte) {
+			check(b, c.Update(ctx, "bench", oras.LockInfo{ID: id}, func(_ context.Context, current []byte) ([]byte, error) { return fn(current), nil }))
+		},
 		lock:   func(id string) { _, err := c.Lock(ctx, "bench", oras.LockInfo{ID: id}); check(b, err) },
 		verify: func(id string) { check(b, c.VerifyLock(ctx, "bench", id)) },
 		unlock: func(id string) { check(b, c.Unlock(ctx, "bench", id)) },
@@ -157,8 +162,8 @@ func newOCI(b *testing.B, host string, requests *atomic.Int64) store {
 func BenchmarkStorage(b *testing.B) {
 	for _, size := range []int{10240, 102400, 1048576, 10485760} {
 		for _, op := range []string{"cycle", "cold", "warm", "write", "lock"} {
-			for _, backend := range []string{"git", "oci", "oci-locked"} {
-				if backend == "oci-locked" && op != "cycle" {
+			for _, backend := range []string{"git", "oci", "oci-locked", "oci-update"} {
+				if (backend == "oci-locked" || backend == "oci-update") && op != "cycle" {
 					continue
 				}
 				b.Run(fmt.Sprintf("%d/%s/%s", size, op, backend), func(b *testing.B) {
@@ -207,6 +212,14 @@ func BenchmarkStorage(b *testing.B) {
 						case "write", "cycle":
 							serial++
 							id := fmt.Sprint(serial)
+							if backend == "oci-update" {
+								s.update(id, func(current []byte) []byte {
+									validate(current)
+									copy(state[len(prefix):], id)
+									return state
+								})
+								continue
+							}
 							if op == "cycle" {
 								s.lock(id)
 								validate(s.read())

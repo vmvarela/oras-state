@@ -254,6 +254,7 @@ type workspaceClient struct {
 	markerTag      string
 	ghcrCache      *ghcrVersionCache
 	manifest       *ocispec.Manifest
+	update         *updateGuard
 }
 
 // newWorkspaceClient creates a workspaceClient for the given stateID (workspace name).
@@ -335,6 +336,10 @@ func (wc *workspaceClient) get(ctx context.Context) ([]byte, error) {
 	} else {
 		data, err = wc.readStateReference(ctx, wc.stateTag)
 	}
+	return wc.finishRead(ctx, data, err)
+}
+
+func (wc *workspaceClient) finishRead(ctx context.Context, data []byte, err error) ([]byte, error) {
 	if err != nil {
 		if isNotFound(err) && !isMissingContent(err) {
 			// The tag itself is absent. In the hashed layout the marker is
@@ -512,6 +517,11 @@ func (c *Client) putState(ctx context.Context, stateID, lockID string, data []by
 	if err != nil {
 		return err
 	}
+	return wc.writeChecked(ctx, obs, lockID, data)
+}
+
+func (wc *workspaceClient) writeChecked(ctx context.Context, obs workspaceObservation, lockID string, data []byte) error {
+	c := wc.client
 	if lockID != "" {
 		if err := wc.verifyLock(ctx, lockID); err != nil {
 			return err
@@ -1226,6 +1236,11 @@ func (c *Client) Lock(ctx context.Context, stateID string, info LockInfo) (strin
 	ctx, cancel := c.opContext(ctx)
 	defer cancel()
 	wc := newWorkspaceClient(c, stateID)
+	return wc.acquire(ctx, info)
+}
+
+func (wc *workspaceClient) acquire(ctx context.Context, info LockInfo) (string, error) {
+	c := wc.client
 	obs, err := wc.checkBeforeLockRead(ctx)
 	if err != nil {
 		return "", err
@@ -1458,6 +1473,15 @@ func (wc *workspaceClient) lock(ctx context.Context, info *LockInfo) (string, er
 		return "", failVerification(fmt.Errorf("recovered lock for tag %q expired before acquisition could be verified", wc.lockTag))
 	}
 
+	if wc.update != nil {
+		wc.update.lockDigest = stableDesc.Digest.String()
+		wc.update.lease = stableData
+		// ORAS ensured this blob existed while preparing our lock. Its
+		// immutable digest is still referenced by the verified lock manifest.
+		if isEmptyJSONDescriptor(stable.Config) {
+			wc.update.config = &stable.Config
+		}
+	}
 	return info.ID, nil
 }
 
@@ -1502,6 +1526,9 @@ func (wc *workspaceClient) readLock(ctx context.Context) (ocispec.Manifest, ocis
 	}
 	if err := validateWorkspaceManifest(m, wc.lockTag, wc.stateID); err != nil {
 		return ocispec.Manifest{}, ocispec.Descriptor{}, err
+	}
+	if g := wc.update; g != nil && g.lockDigest != "" && g.lockDigest != d.Digest.String() {
+		return ocispec.Manifest{}, ocispec.Descriptor{}, fmt.Errorf("lock %q changed during update", wc.lockTag)
 	}
 	return m, d, nil
 }
@@ -1854,10 +1881,15 @@ func (c *Client) WaitForRetention() {
 // annotations, so a publication can be re-pushed with identical bytes (one
 // stable digest) instead of minting a fresh updated_at per attempt.
 func (wc *workspaceClient) packStateManifestAnnotated(ctx context.Context, layers []ocispec.Descriptor, annotations map[string]string) (ocispec.Descriptor, error) {
-	return oras.PackManifest(ctx, wc.client.repoClient.inner, oras.PackManifestVersion1_1, artifactTypeState, oras.PackManifestOptions{
-		Layers:              layers,
-		ManifestAnnotations: annotations,
-	})
+	return oras.PackManifest(ctx, wc.client.repoClient.inner, oras.PackManifestVersion1_1, artifactTypeState, wc.stateOptions(layers, annotations))
+}
+
+func (wc *workspaceClient) stateOptions(layers []ocispec.Descriptor, annotations map[string]string) oras.PackManifestOptions {
+	opts := oras.PackManifestOptions{Layers: layers, ManifestAnnotations: annotations}
+	if wc.update != nil {
+		opts.ConfigDescriptor = wc.update.config
+	}
+	return opts
 }
 
 // discardPusher lets PackManifest compute a manifest's descriptor — and
@@ -1882,10 +1914,7 @@ func (discardPusher) Push(context.Context, ocispec.Descriptor, io.Reader) error 
 // is computed by packing once more, so an absent created stamp would make the
 // two packs mint different digests.
 func (wc *workspaceClient) publishCurrentState(ctx context.Context, layers []ocispec.Descriptor, annotations map[string]string) (ocispec.Descriptor, error) {
-	opts := oras.PackManifestOptions{
-		Layers:              layers,
-		ManifestAnnotations: annotations,
-	}
+	opts := wc.stateOptions(layers, annotations)
 	expected, err := oras.PackManifest(ctx, discardPusher{}, oras.PackManifestVersion1_1, artifactTypeState, opts)
 	if err != nil {
 		return ocispec.Descriptor{}, err
