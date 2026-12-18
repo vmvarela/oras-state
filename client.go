@@ -806,8 +806,19 @@ func (wc *workspaceClient) rejectMarkerOnly(ctx context.Context, obs workspaceOb
 // and zero layers. It returns false (not an error) only when the tag is
 // genuinely absent; malformed or incomplete metadata propagates.
 func (wc *workspaceClient) verifiedMarkerPresent(ctx context.Context) (bool, error) {
-	_, found, err := wc.resolveVerifiedMarker(ctx)
-	return found, err
+	m, _, err := tryDirectManifest(ctx, wc.client.repoClient.inner, wc.markerTag)
+	if errors.Is(err, errNeedResolve) {
+		// Keep the original descriptor pinned across content retries.
+		_, found, err := wc.resolveVerifiedMarker(ctx)
+		return found, err
+	}
+	if err != nil {
+		return false, fmt.Errorf("verifying workspace marker %q: %w", wc.markerTag, err)
+	}
+	if err := validateWorkspaceMarker(m, wc.markerTag, wc.stateID); err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // resolveVerifiedMarker resolves and PINS the marker descriptor, then validates
@@ -1386,7 +1397,7 @@ func (wc *workspaceClient) lock(ctx context.Context, info *LockInfo) (string, er
 		return err
 	}
 
-	held, heldDesc, err := wc.fetchManifestWithDesc(ctx, wc.lockTag)
+	held, heldDesc, err := wc.readLock(ctx)
 	if err != nil {
 		return "", failVerification(fmt.Errorf("failed to verify lock acquisition: %w", err))
 	}
@@ -1421,7 +1432,7 @@ func (wc *workspaceClient) lock(ctx context.Context, info *LockInfo) (string, er
 
 	// A different digest is not ours to clear. After an ambiguous publish,
 	// report contention only when the read confirms a different holder.
-	stable, stableDesc, err := wc.fetchManifestWithDesc(ctx, wc.lockTag)
+	stable, stableDesc, err := wc.readLock(ctx)
 	if err != nil {
 		return "", failVerification(fmt.Errorf("failed to confirm lock stability: %w", err))
 	}
@@ -1482,8 +1493,21 @@ func (c *Client) VerifyLock(ctx context.Context, stateID, lockID string) error {
 	return wc.verifyLock(ctx, lockID)
 }
 
+// readLock is for a lock expected to exist. Initial acquisition still
+// resolves first so an uncontended miss costs just one HEAD.
+func (wc *workspaceClient) readLock(ctx context.Context) (ocispec.Manifest, ocispec.Descriptor, error) {
+	m, d, err := fetchTagManifest(ctx, wc.client.repoClient.inner, wc.lockTag)
+	if err != nil {
+		return ocispec.Manifest{}, ocispec.Descriptor{}, err
+	}
+	if err := validateWorkspaceManifest(m, wc.lockTag, wc.stateID); err != nil {
+		return ocispec.Manifest{}, ocispec.Descriptor{}, err
+	}
+	return m, d, nil
+}
+
 func (wc *workspaceClient) verifyLock(ctx context.Context, lockID string) error {
-	fm, _, err := wc.fetchManifestWithDesc(ctx, wc.lockTag)
+	fm, _, err := wc.readLock(ctx)
 	if err != nil {
 		if isNotFound(err) && !isMissingContent(err) {
 			return fmt.Errorf("lock for %q no longer exists", wc.lockTag)
@@ -1701,7 +1725,7 @@ func (wc *workspaceClient) unlock(ctx context.Context, id string) error {
 	if id == "" {
 		return errors.New("lock ID is required")
 	}
-	fm, desc, err := wc.fetchManifestWithDesc(ctx, wc.lockTag)
+	fm, desc, err := wc.readLock(ctx)
 	if err != nil {
 		if isNotFound(err) && !isMissingContent(err) {
 			return nil

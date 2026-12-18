@@ -41,6 +41,21 @@ The mandatory CI target. Tests run PlainHTTP without authentication, using eithe
 - `/v2/_catalog` requires an administrator account; use project robot accounts (basic auth) for automation — push permission implies pull.
 - Evaluated 2026-10-18 against a local Harbor v2.15.4 over HTTP (admin account): state round-trip including delete, lock/unlock, and compressed history with client-side retention all pass (`TestHarborIntegration_*`). Since then the same suite runs on every CI run against a throwaway local instance.
 
+## Registry request behavior
+
+For workspace checks, lock verification and recovery marker checks, the client
+can read a tag and verify its content in one GET. The registry must provide
+both a digest and a known response size. Redirects, incomplete metadata and
+404 responses trigger separate resolution. A digest mismatch fails the read.
+The initial lock probe still uses HEAD and the stability check still reads
+the registry twice.
+
+ORAS can upload blobs up to 4 MiB in a single POST. This can temporarily
+buffer another copy of the payload. Larger blobs use the regular upload
+session. If a registry returns an upload location or reports the feature
+unsupported, ORAS handles the session and remembers that capability on the
+repository client.
+
 ## Mutable tags and concurrency
 
 OCI tags are last-writer-wins with no compare-and-swap. The [conditional-write investigation](oci-cas-investigation.md) explains why OCI defines no portable conditional-update mechanism and the current fail-closed model remains the contract.
