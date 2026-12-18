@@ -3,6 +3,7 @@ package compare
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"math/rand/v2"
 	"net/http"
 	"os"
@@ -11,6 +12,7 @@ import (
 	"regexp"
 	"slices"
 	"strconv"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -19,6 +21,54 @@ import (
 )
 
 const project = "vmvarela/oras-state"
+
+var digestRE = regexp.MustCompile(`sha256:[0-9a-fA-F]+`)
+
+type traceKey struct {
+	caseName, method, path string
+	status                 int
+}
+
+type tracer struct {
+	mu          sync.Mutex
+	currentCase string
+	counts      map[traceKey]int
+}
+
+type tracingTransport struct {
+	http.RoundTripper
+	tracer *tracer
+}
+
+func (t tracingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	resp, err := t.RoundTripper.RoundTrip(req)
+	status := 0
+	if err == nil {
+		status = resp.StatusCode
+	}
+	t.tracer.mu.Lock()
+	t.tracer.counts[traceKey{t.tracer.currentCase, req.Method, digestRE.ReplaceAllString(req.URL.Path, "<digest>"), status}]++
+	t.tracer.mu.Unlock()
+	return resp, err
+}
+
+func (t *tracer) lines(caseName string) []string {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	var out []string
+	for k, n := range t.counts {
+		if k.caseName != caseName {
+			continue
+		}
+		status := strconv.Itoa(k.status)
+		if k.status == 0 {
+			status = "ERR"
+		}
+		out = append(out, fmt.Sprintf("TRACE case=%s %s %s -> %s x%d", caseName, k.method, k.path, status, n))
+	}
+	slices.Sort(out)
+	return out
+}
 
 // Exercise the same measurement code locally without any GitHub credentials.
 func TestRegistrySmoke(t *testing.T) {
@@ -93,10 +143,18 @@ func seed(t *testing.T, url, name, file string, data []byte) {
 func measure(t *testing.T, host, url, branch, file, ws string, state []byte, n int, live bool) {
 	ctx := t.Context()
 	var requests atomic.Int64
+	var trace *tracer
+	if os.Getenv("BENCH_TRACE") != "" {
+		trace = &tracer{counts: map[traceKey]int{}}
+	}
 	openOCI := func() *oras.Client {
+		var rt http.RoundTripper = measuredTransport{http.DefaultTransport, &requests}
+		if trace != nil {
+			rt = tracingTransport{rt, trace}
+		}
 		cfg := oras.Config{
 			PlainHTTP:  !live,
-			HTTPClient: &http.Client{Transport: measuredTransport{http.DefaultTransport, &requests}},
+			HTTPClient: &http.Client{Transport: rt},
 		}
 		if live {
 			cfg.Token = os.Getenv("GIT_PASSWORD")
@@ -131,9 +189,19 @@ func measure(t *testing.T, host, url, branch, file, ws string, state []byte, n i
 	// Git requests are not counted here; git RESULT lines report req=0.
 	reqResults := map[string][]int64{}
 	sample := func(key string, fn func()) {
+		if trace != nil {
+			trace.mu.Lock()
+			trace.currentCase = key
+			trace.mu.Unlock()
+		}
 		before := requests.Load()
 		start := time.Now()
 		fn()
+		if trace != nil {
+			trace.mu.Lock()
+			trace.currentCase = ""
+			trace.mu.Unlock()
+		}
 		results[key] = append(results[key], time.Since(start))
 		reqResults[key] = append(reqResults[key], requests.Load()-before)
 	}
@@ -171,5 +239,10 @@ func measure(t *testing.T, host, url, branch, file, ws string, state []byte, n i
 		slices.Sort(req)
 		median := req[len(req)/2]
 		t.Logf("RESULT bytes=%d case=%s n=%d p50=%d p95=%d p99=%d ms req=%d", len(state), key, len(a), pct(50), pct(95), pct(99), median)
+		if trace != nil {
+			for _, line := range trace.lines(key) {
+				t.Logf("%s", line)
+			}
+		}
 	}
 }
