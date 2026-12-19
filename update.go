@@ -17,11 +17,12 @@ var ErrStateChanged = errors.New("state changed during update")
 // updateGuard lives on one operation only. An ID match alone cannot
 // distinguish a replacement lock using the same caller-supplied ID.
 type updateGuard struct {
-	hint       workspaceObservation
-	prefetched []byte
-	lockDigest string
-	lease      *lockManifestData
-	config     *ocispec.Descriptor
+	hint         workspaceObservation
+	prefetched   []byte
+	lockDigest   string
+	lease        *lockManifestData
+	config       *ocispec.Descriptor
+	unlockMarker *preparedLock
 }
 
 // Update acquires a lock, reads the current state and calls change at most
@@ -99,7 +100,11 @@ func (c *Client) Update(ctx context.Context, stateID string, info LockInfo, chan
 		return ErrStateChanged
 	}
 	phasetrace.Set(ctx, "write")
-	return wc.writeChecked(ctx, obs, id, next)
+	if err := wc.writeChecked(ctx, obs, id, next); err != nil {
+		return err
+	}
+	wc.update.unlockMarker = obs.unlockMarker
+	return nil
 }
 
 // Use only the stability interval for speculative I/O. Starting the timer

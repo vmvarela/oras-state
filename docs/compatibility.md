@@ -150,3 +150,10 @@ compares the live lock digest to the one pinned at acquisition immediately
 before retagging. It still checks the result afterward. A different digest
 aborts cleanup even if the holder ID matches. A missing lock is left alone.
 Standalone Unlock still reads the owner from the manifest.
+
+After a successful GHCR Update, cleanup can reuse the exact empty marker
+bytes verified during the post-callback workspace check. The snapshot
+lasts only for this operation. Changes to the marker tag during publication
+are not rechecked on this path. The current lock digest is still resolved
+immediately before retagging. Failed updates and unverified markers keep
+the normal cleanup path.

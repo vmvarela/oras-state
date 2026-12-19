@@ -826,7 +826,7 @@ func (wc *workspaceClient) rejectMarkerOnly(ctx context.Context, obs workspaceOb
 // and zero layers. It returns false (not an error) only when the tag is
 // genuinely absent; malformed or incomplete metadata propagates.
 func (wc *workspaceClient) verifiedMarkerPresent(ctx context.Context) (bool, error) {
-	m, _, err := tryDirectManifest(ctx, wc.client.repoClient.inner, wc.markerTag)
+	m, _, _, err := tryDirectManifest(ctx, wc.client.repoClient.inner, wc.markerTag)
 	if errors.Is(err, errNeedResolve) {
 		// Keep the original descriptor pinned across content retries.
 		_, found, err := wc.resolveVerifiedMarker(ctx)
@@ -1790,6 +1790,9 @@ func (wc *workspaceClient) unlock(ctx context.Context, id string) error {
 	// check. Keep the ordinary ownership read before any marker creation.
 	if g := wc.update; g != nil && g.lockDigest != "" && g.lease != nil &&
 		g.lease.HolderID == id && wc.client.ghcrRegistry() && slices.Contains(g.hint.reservedTags, wc.unlockedTag) {
+		if g.unlockMarker != nil {
+			return wc.retagPrepared(ctx, *g.unlockMarker, g.lockDigest, true)
+		}
 		if marker, ok := wc.directUnlockedMarker(ctx); ok {
 			return wc.retagPrepared(ctx, marker, g.lockDigest, true)
 		}
@@ -2439,6 +2442,11 @@ func (wc *workspaceClient) directUnlockedMarker(ctx context.Context) (preparedLo
 	if err != nil {
 		return preparedLock{}, false
 	}
+	return wc.verifiedUnlockMarker(body, desc)
+}
+
+// The caller must have checked the digest and size of the original bytes.
+func (wc *workspaceClient) verifiedUnlockMarker(body []byte, desc ocispec.Descriptor) (preparedLock, bool) {
 	data, err := decodeCopyManifest(body, desc)
 	if err != nil || !wc.client.isCopyUnlockMarker(data, strings.TrimPrefix(wc.unlockedTag, unlockedTagPrefix)) {
 		return preparedLock{}, false

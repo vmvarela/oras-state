@@ -94,6 +94,7 @@ type workspaceObservation struct {
 	reservedTags  []string
 	stateManifest *ocispec.Manifest
 	stateDigest   string
+	unlockMarker  *preparedLock
 }
 
 // checkWorkspace is a preflight, NOT CAS. It neither fences old binaries nor
@@ -165,7 +166,7 @@ func (wc *workspaceClient) checkWorkspaceTags(ctx context.Context, deferLockRead
 	g.SetLimit(10)
 	for _, tag := range identityTags {
 		g.Go(func() error {
-			manifest, desc, err := fetchTagManifest(gctx, wc.client.repoClient.inner, tag)
+			manifest, desc, body, err := fetchTagManifestWithBody(gctx, wc.client.repoClient.inner, tag)
 			if isNotFound(err) && !isMissingContent(err) {
 				// Concurrent deletion: no object remains to inspect.
 				return nil
@@ -175,6 +176,13 @@ func (wc *workspaceClient) checkWorkspaceTags(ctx context.Context, deferLockRead
 			}
 			if err := validateWorkspaceManifest(manifest, tag, wc.stateID); err != nil {
 				return err
+			}
+			// Only the post-callback observation may supply cleanup bytes.
+			// The mutable lock itself is always checked separately.
+			if tag == wc.unlockedTag && body != nil && wc.update != nil && wc.update.lockDigest != "" && wc.client.ghcrRegistry() {
+				if marker, ok := wc.verifiedUnlockMarker(body, desc); ok {
+					obs.unlockMarker = &marker
+				}
 			}
 			// Only the state goroutine writes obs.stateManifest; g.Wait
 			// orders it before any caller reads the observation.
@@ -200,20 +208,27 @@ var errNeedResolve = errors.New("manifest GET requires descriptor resolution")
 // fetchTagManifest always goes to the registry. Never cache lock ownership
 // between observations, even when both observations expect the same digest.
 func fetchTagManifest(ctx context.Context, repo orasRepository, tag string) (ocispec.Manifest, ocispec.Descriptor, error) {
-	m, d, err := tryDirectManifest(ctx, repo, tag)
-	if errors.Is(err, errNeedResolve) {
-		return resolveAndFetchManifest(ctx, repo, tag)
-	}
+	m, d, _, err := fetchTagManifestWithBody(ctx, repo, tag)
 	return m, d, err
 }
 
-func tryDirectManifest(ctx context.Context, repo orasRepository, tag string) (ocispec.Manifest, ocispec.Descriptor, error) {
+// Only the digest-verified direct path supplies reusable original bytes.
+func fetchTagManifestWithBody(ctx context.Context, repo orasRepository, tag string) (ocispec.Manifest, ocispec.Descriptor, []byte, error) {
+	m, d, body, err := tryDirectManifest(ctx, repo, tag)
+	if errors.Is(err, errNeedResolve) {
+		m, desc, err := resolveAndFetchManifest(ctx, repo, tag)
+		return m, desc, nil, err
+	}
+	return m, d, body, err
+}
+
+func tryDirectManifest(ctx context.Context, repo orasRepository, tag string) (ocispec.Manifest, ocispec.Descriptor, []byte, error) {
 	data, desc, err := tryDirectManifestBytes(ctx, repo, tag)
 	if err != nil {
-		return ocispec.Manifest{}, desc, err
+		return ocispec.Manifest{}, desc, nil, err
 	}
 	m, err := decodeManifest(data, desc, tag)
-	return m, desc, err
+	return m, desc, data, err
 }
 
 func tryDirectManifestBytes(ctx context.Context, repo orasRepository, tag string) ([]byte, ocispec.Descriptor, error) {
