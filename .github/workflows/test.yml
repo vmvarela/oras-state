@@ -10,6 +10,10 @@ on:
         description: Run live GHCR integration tests (writes to ghcr.io/vmvarela/oras-state)
         type: boolean
         default: false
+      run_ghcr_destructive:
+        description: Run deletion and purge against disposable GHCR packages
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -141,7 +145,7 @@ jobs:
 
   ghcr-integration:
     name: Integration Test (GHCR)
-    if: github.event_name == 'workflow_dispatch' && inputs.run_ghcr
+    if: github.event_name == 'workflow_dispatch' && (inputs.run_ghcr || inputs.run_ghcr_destructive)
     runs-on: ubuntu-latest
     timeout-minutes: 15
     permissions:
@@ -152,7 +156,13 @@ jobs:
       - uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
           go-version-file: go.mod
-      - env:
+      - if: inputs.run_ghcr
+        env:
           TF_ORAS_GHCR_TEST: "1"
           TF_ORAS_GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: go test -race -v -timeout 300s ./... -run TestGHCRIntegration
+      - if: inputs.run_ghcr_destructive
+        env:
+          TF_ORAS_GHCR_TEST: "1"
+          TF_ORAS_GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: go test -race -v -timeout 10m ./... -run '^TestGHCRDestructive$'
