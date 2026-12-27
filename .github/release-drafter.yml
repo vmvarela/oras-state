@@ -10,16 +10,19 @@ categories:
         breaking: true
   - title: "🚀 Features"
     semver-increment: "minor"
-    labels:
-      - "enhancement"
+    when:
+      conventional:
+        type: "feat"
   - title: "🐛 Bug Fixes"
     semver-increment: "patch"
-    labels:
-      - "bug"
+    when:
+      conventional:
+        type: "fix"
   - title: "📖 Documentation"
     semver-increment: "patch"
-    labels:
-      - "documentation"
+    when:
+      conventional:
+        type: "docs"
   - title: "🧰 Maintenance"
     semver-increment: "patch"
 
@@ -27,19 +30,6 @@ change-template: "- $CHANGE_TITLE $CHANGE_AUTHORS ($CHANGE_REFERENCE)"
 change-title-escapes: "\\<*_&"
 sync-labels: true
 
-autolabeler:
-  - labels:
-      - "enhancement"
-    title:
-      - "/^feat(\\(.+\\))?!?:/i"
-  - labels:
-      - "bug"
-    title:
-      - "/^fix(\\(.+\\))?!?:/i"
-  - labels:
-      - "documentation"
-    title:
-      - "/^docs(\\(.+\\))?!?:/i"
 
 template: |
   ## What's Changed
